@@ -8,19 +8,19 @@
   "crons": [
     {
       "path": "/api/autopost?slot=1",
-      "schedule": "15 3 * * *"
+      "schedule": "0 6 * * *"
     },
     {
       "path": "/api/autopost?slot=2",
-      "schedule": "15 9 * * *"
+      "schedule": "0 10 * * *"
     },
     {
       "path": "/api/autopost?slot=3",
-      "schedule": "15 15 * * *"
+      "schedule": "0 14 * * *"
     },
     {
       "path": "/api/autopost?slot=4",
-      "schedule": "15 21 * * *"
+      "schedule": "0 18 * * *"
     }
   ]
 }

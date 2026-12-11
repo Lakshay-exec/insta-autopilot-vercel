@@ -74,10 +74,10 @@ class Settings(BaseModel):
 
     # Visual Finishing
     lut_filename: str = ""
-    desaturation_factor: float = Field(default=0.88, ge=0.0, le=1.5)
-    vignette_strength: float = Field(default=0.38, ge=0.0, le=1.0)
-    grain_intensity: float = Field(default=0.025, ge=0.0, le=0.2)
-    min_post_interval_hours: float = Field(default=4.0, ge=0.0, le=168.0)
+    desaturation_factor: float = Field(default=1.06, ge=0.0, le=1.5)
+    vignette_strength: float = Field(default=0.22, ge=0.0, le=1.0)
+    grain_intensity: float = Field(default=0.014, ge=0.0, le=0.2)
+    min_post_interval_hours: float = Field(default=3.5, ge=0.0, le=168.0)
 
     @field_validator("graph_api_version")
     @classmethod
@@ -218,8 +218,8 @@ def load_settings(
         subreddits=_split_csv(os.environ.get("SUBREDDITS")) or default_subreddits,
         topic_seeds=_split_csv(os.environ.get("TOPIC_SEEDS")) or default_seeds,
         lut_filename=os.environ.get("LUT_FILENAME", "").strip(),
-        desaturation_factor=float(os.environ.get("DESATURATION_FACTOR", "0.88")),
-        vignette_strength=float(os.environ.get("VIGNETTE_STRENGTH", "0.38")),
-        grain_intensity=float(os.environ.get("GRAIN_INTENSITY", "0.025")),
-        min_post_interval_hours=float(os.environ.get("MIN_POST_INTERVAL_HOURS", "4.0")),
+        desaturation_factor=float(os.environ.get("DESATURATION_FACTOR", "1.06")),
+        vignette_strength=float(os.environ.get("VIGNETTE_STRENGTH", "0.22")),
+        grain_intensity=float(os.environ.get("GRAIN_INTENSITY", "0.014")),
+        min_post_interval_hours=float(os.environ.get("MIN_POST_INTERVAL_HOURS", "3.5")),
     )

@@ -105,8 +105,17 @@ def execute_autopost(
             update={"ig_user_id": resolved_ig_id, "ig_access_token": active_token}
         )
 
-    if mode is None and slot == 2:
-        mode = "valorant_meme"
+    # 2 Valorant posts (slots 1 & 3) + 2 Other PC/Console game posts (slots 2 & 4) daily
+    if theme is None and slot in (1, 3):
+        theme = (
+            "Valorant only: sharp, relatable Valorant ranked/duo thoughts, clutch mentality, "
+            "or dry-humor tactical shooter observations with vibrant cinematic Valorant artwork."
+        )
+    elif theme is None and slot in (2, 4):
+        theme = (
+            "PC & Console games other than Valorant (Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, "
+            "Ghost of Tsushima, Counter-Strike 2, God of War, Sekiro): cinematic gaming quotes & mindset thoughts."
+        )
 
     run_id = uuid.uuid4().hex[:10]
     work_dir = settings.temp_dir / run_id

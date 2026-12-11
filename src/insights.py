@@ -47,6 +47,9 @@ class PerformanceBrief(BaseModel):
     top_performing_topics: list[str] = Field(default_factory=list)
     winning_hooks: list[str] = Field(default_factory=list)
     weak_patterns_to_avoid: list[str] = Field(default_factory=list)
+    last_post_mistake_diagnosis: str = Field(
+        default="Previous posts were too generic; sharpen emotional specificity and visual contrast."
+    )
     recommended_format_ratio: FormatRatio = Field(default_factory=FormatRatio)
 
 
@@ -265,7 +268,8 @@ def audit_performance(
         "Distribution score = (saved * 3 + shares * 2 + comments) / max(reach, 1).\n"
         f"Recent non-Reels posts:\n{json.dumps(summary_rows, indent=2)}\n\n"
         "Return strict JSON summarizing 3-5 top_performing_topics, 3-5 winning_hooks, "
-        "3-5 weak_patterns_to_avoid, and recommended_format_ratio (single vs carousel summing to 1.0)."
+        "3-5 weak_patterns_to_avoid, last_post_mistake_diagnosis (specifically explain what mistake caused the lowest-scoring recent post to underperform and how the next post must fix it), "
+        "and recommended_format_ratio (single vs carousel summing to 1.0)."
     )
 
     try:

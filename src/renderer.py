@@ -119,18 +119,17 @@ def _measure_multiline_height(
 
 def _apply_readability_scrim(base: Image.Image, mode: str) -> Image.Image:
     """
-    Composites a smooth top-heavy dark gradient scrim across the upper ~50%
-    so white typography pops cleanly while the lower ~50% game artwork stays vibrant.
+    Cinematic director scrim: softly darkens only the upper text band so white
+    typography is razor-sharp while the lower 60% game artwork stays bright & vivid.
     """
     y = np.linspace(0.0, 1.0, TARGET_HEIGHT, dtype=np.float32)[:, None]
 
-    # Upper zone darkened cleanly for crisp white text; lower 45% kept clear for game art
-    alpha = np.interp(y, [0.0, 0.22, 0.44, 0.62, 1.0], [185.0, 195.0, 130.0, 35.0, 20.0])
+    alpha = np.interp(y, [0.0, 0.24, 0.42, 0.58, 1.0], [125.0, 142.0, 82.0, 10.0, 0.0])
 
     scrim_rgba = np.zeros((TARGET_HEIGHT, TARGET_WIDTH, 4), dtype=np.uint8)
-    scrim_rgba[:, :, 0] = 8
-    scrim_rgba[:, :, 1] = 10
-    scrim_rgba[:, :, 2] = 15
+    scrim_rgba[:, :, 0] = 6
+    scrim_rgba[:, :, 1] = 8
+    scrim_rgba[:, :, 2] = 14
     scrim_rgba[:, :, 3] = np.broadcast_to(alpha, (TARGET_HEIGHT, TARGET_WIDTH)).astype(np.uint8)
 
     scrim_img = Image.fromarray(scrim_rgba, mode="RGBA")

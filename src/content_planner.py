@@ -221,14 +221,21 @@ def plan_post(
             + "\n\n"
         )
 
+    mistake_note = (
+        f"LAST POST MISTAKE TO FIX THIS RUN: {brief.last_post_mistake_diagnosis}\n"
+        if brief and brief.last_post_mistake_diagnosis
+        else ""
+    )
     prompt = (
         f"You are creating an Instagram feed post (static photo or carousel ONLY—never a Reel) "
         f"for the niche: {settings.niche_name}.\n"
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
+        f"{mistake_note}"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
         f"{banned_block}"
         f"{theme_instruction}"
+        f"- Make this post noticeably sharper, more emotionally resonant, and more save/story-share worthy than the previous one.\n"
         f"- Pick a fresh PC or console game angle (rotate across Valorant, Elden Ring, Cyberpunk 2077, Counter-Strike 2, Red Dead Redemption 2, Ghost of Tsushima, GTA, God of War — NO mobile games) and set post_type='{target_type}'.\n"
         "- BANNED CLICHES: Never use 'one last game', '2 AM', '3 AM', 'refuses to log off', or 'mental breakdown'. Write completely fresh, specific thoughts.\n"
         "- Tone & Voice: Sound like a real person writing short, genuine thoughts people screenshot for Stories or send to friends. Examples of the right voice:\n"
