@@ -33,7 +33,7 @@ from src.publisher import (  # noqa: E402
     resolve_instagram_user_id,
 )
 from src.renderer import render_post_slides  # noqa: E402
-from src.storage import R2Storage, default_state  # noqa: E402
+from src.storage import create_storage, default_state  # noqa: E402
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
 
 logging.basicConfig(
@@ -85,9 +85,9 @@ def execute_autopost(
     if not dry_run:
         settings.validate_live_requirements()
 
-    r2: R2Storage | None = R2Storage(settings) if settings.has_r2_credentials() else None
-    state = r2.load_state() if r2 is not None else default_state()
-    cached_brief = r2.load_performance_brief() if r2 is not None else None
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    cached_brief = storage.load_performance_brief() if storage is not None else None
 
     if not dry_run and _cooldown_active(state, settings.min_post_interval_hours, force=force):
         return {"status": "skipped_cooldown", "slot": slot}
@@ -105,8 +105,8 @@ def execute_autopost(
     brief: PerformanceBrief
     if settings.has_ig_credentials() and settings.gemini_api_key:
         brief = audit_performance(settings, previous_brief=cached_brief)
-        if r2 is not None and not dry_run:
-            r2.save_performance_brief(brief)
+        if storage is not None and not dry_run:
+            storage.save_performance_brief(brief)
     else:
         brief = cached_brief or build_default_brief(settings.niche_name)
 
@@ -183,13 +183,13 @@ def execute_autopost(
             "output_dir": str(slides_out_dir),
         }
 
-    assert r2 is not None
+    assert storage is not None
     uploaded_keys: list[str] = []
     public_urls: list[str] = []
 
     try:
         for slide_path in rendered_slides:
-            obj_key, pub_url = r2.upload_slide(slide_path, run_id=run_id)
+            obj_key, pub_url = storage.upload_slide(slide_path, run_id=run_id)
             uploaded_keys.append(obj_key)
             public_urls.append(pub_url)
 
@@ -213,7 +213,7 @@ def execute_autopost(
                 is_ai_generated=package.is_ai_generated,
             )
     finally:
-        r2.delete_objects(uploaded_keys)
+        storage.delete_objects(uploaded_keys)
 
     record_topic_in_state(state, package.topic_title, package.topic_url)
     state["last_post_at"] = pub_result.published_at
@@ -230,7 +230,7 @@ def execute_autopost(
         }
     )
     state["published_posts"] = published_history[-100:]
-    r2.save_state(state)
+    storage.save_state(state)
 
     return {
         "status": "published",

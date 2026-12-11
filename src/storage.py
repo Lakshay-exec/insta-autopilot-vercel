@@ -1,4 +1,4 @@
-"""Cloudflare R2 (boto3 S3-compatible) slide staging, cleanup, and private state persistence."""
+"""Object storage backends (Vercel Blob or Cloudflare R2) for slide staging and state sync."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import boto3
+import requests
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 from PIL import Image
@@ -19,9 +20,12 @@ from src.insights import PerformanceBrief
 
 logger = logging.getLogger(__name__)
 
+_BLOB_API_BASE = "https://blob.vercel-storage.com"
+_BLOB_API_VERSION = "7"
+
 
 def default_state() -> dict[str, Any]:
-    """Initial empty runtime state structure stored privately in R2."""
+    """Initial empty runtime state structure."""
     return {
         "active_ig_token": "",
         "last_post_at": "",
@@ -34,6 +38,18 @@ def default_state() -> dict[str, Any]:
     }
 
 
+def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
+    sanitized = dict(state)
+    for key in ("seen_urls", "recent_topics", "used_image_ids", "replied_comment_ids"):
+        if isinstance(sanitized.get(key), list):
+            sanitized[key] = sanitized[key][-300:]
+    if isinstance(sanitized.get("seen_topic_hashes"), list):
+        sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-600:]
+    if isinstance(sanitized.get("published_posts"), list):
+        sanitized["published_posts"] = sanitized["published_posts"][-100:]
+    return sanitized
+
+
 def _png_to_instagram_jpeg_bytes(image_path: Path, quality: int = 95) -> bytes:
     """Converts a 1080x1350 PNG into sRGB JPEG bytes for Graph API v22.0 compatibility."""
     with Image.open(image_path) as img:
@@ -42,8 +58,100 @@ def _png_to_instagram_jpeg_bytes(image_path: Path, quality: int = 95) -> bytes:
         return buf.getvalue()
 
 
+class VercelBlobStorage:
+    """Zero-card Vercel Blob storage backend using BLOB_READ_WRITE_TOKEN."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.token = settings.blob_read_write_token
+        self._headers = {
+            "Authorization": f"Bearer {self.token}",
+            "x-api-version": _BLOB_API_VERSION,
+        }
+
+    def _put_bytes(self, pathname: str, body: bytes, content_type: str) -> str:
+        clean_path = pathname.lstrip("/")
+        resp = requests.put(
+            f"{_BLOB_API_BASE}/{clean_path}",
+            headers={
+                **self._headers,
+                "x-content-type": content_type,
+                "x-add-random-suffix": "0",
+                "x-allow-overwrite": "1",
+            },
+            data=body,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return str(resp.json()["url"])
+
+    def _get_json(self, pathname: str) -> dict[str, Any] | None:
+        clean_path = pathname.lstrip("/")
+        resp = requests.get(
+            _BLOB_API_BASE,
+            headers=self._headers,
+            params={"prefix": clean_path, "limit": 5},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        for blob in resp.json().get("blobs", []):
+            if blob.get("pathname") == clean_path and blob.get("url"):
+                file_resp = requests.get(blob["url"], timeout=20)
+                if file_resp.status_code == 404:
+                    return None
+                file_resp.raise_for_status()
+                return json.loads(file_resp.text)
+        return None
+
+    def upload_slide(self, slide_path: Path, run_id: str | None = None) -> tuple[str, str]:
+        batch = run_id or uuid.uuid4().hex[:12]
+        pathname = f"{self.settings.r2_slides_prefix}/{batch}/{slide_path.stem}.jpg"
+        jpeg_bytes = _png_to_instagram_jpeg_bytes(slide_path)
+        url = self._put_bytes(pathname, jpeg_bytes, "image/jpeg")
+        return url, url
+
+    def delete_objects(self, keys_or_urls: list[str]) -> None:
+        urls = [u for u in keys_or_urls if u.startswith("http")]
+        if not urls:
+            return
+        try:
+            resp = requests.post(
+                f"{_BLOB_API_BASE}/delete",
+                headers={**self._headers, "Content-Type": "application/json"},
+                json={"urls": urls},
+                timeout=20,
+            )
+            resp.raise_for_status()
+        except Exception as exc:
+            logger.warning("Failed to delete temporary Vercel Blob objects: %s", exc)
+
+    def load_state(self) -> dict[str, Any]:
+        data = self._get_json(self.settings.r2_state_key)
+        state = default_state()
+        if isinstance(data, dict):
+            state.update(data)
+        return state
+
+    def save_state(self, state: dict[str, Any]) -> None:
+        payload = json.dumps(_sanitize_state(state), indent=2, ensure_ascii=False).encode("utf-8")
+        self._put_bytes(self.settings.r2_state_key, payload, "application/json")
+
+    def load_performance_brief(self) -> PerformanceBrief | None:
+        data = self._get_json(self.settings.r2_brief_key)
+        if not data:
+            return None
+        try:
+            return PerformanceBrief.model_validate(data)
+        except Exception:
+            return None
+
+    def save_performance_brief(self, brief: PerformanceBrief) -> None:
+        payload = json.dumps(brief.model_dump(), indent=2, ensure_ascii=False).encode("utf-8")
+        self._put_bytes(self.settings.r2_brief_key, payload, "application/json")
+
+
 class R2Storage:
-    """Manages private runtime state and ephemeral slide hosting on Cloudflare R2."""
+    """Cloudflare R2 (boto3 S3-compatible) slide hosting and private state backend."""
 
     def __init__(self, settings: Settings, s3_client: Any | None = None) -> None:
         self.settings = settings
@@ -65,7 +173,6 @@ class R2Storage:
         return f"{self.settings.r2_public_base_url}/{clean_key}"
 
     def upload_slide(self, slide_path: Path, run_id: str | None = None) -> tuple[str, str]:
-        """Uploads a rendered slide to R2 as an Instagram-compliant JPEG and returns (key, url)."""
         batch = run_id or uuid.uuid4().hex[:12]
         object_key = f"{self.settings.r2_slides_prefix}/{batch}/{slide_path.stem}.jpg"
         jpeg_bytes = _png_to_instagram_jpeg_bytes(slide_path)
@@ -80,7 +187,6 @@ class R2Storage:
         return object_key, self.build_public_url(object_key)
 
     def delete_objects(self, keys: list[str]) -> None:
-        """Deletes temporary slide objects from R2 immediately after publishing."""
         for key in keys:
             try:
                 self.client.delete_object(Bucket=self.settings.r2_bucket_name, Key=key)
@@ -113,15 +219,11 @@ class R2Storage:
         return state
 
     def save_state(self, state: dict[str, Any]) -> None:
-        sanitized = dict(state)
-        for key in ("seen_urls", "recent_topics", "used_image_ids", "replied_comment_ids"):
-            if isinstance(sanitized.get(key), list):
-                sanitized[key] = sanitized[key][-300:]
-        if isinstance(sanitized.get("seen_topic_hashes"), list):
-            sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-600:]
-        if isinstance(sanitized.get("published_posts"), list):
-            sanitized["published_posts"] = sanitized["published_posts"][-100:]
-        self._put_json(self.settings.effective_state_bucket, self.settings.r2_state_key, sanitized)
+        self._put_json(
+            self.settings.effective_state_bucket,
+            self.settings.r2_state_key,
+            _sanitize_state(state),
+        )
 
     def load_performance_brief(self) -> PerformanceBrief | None:
         data = self._get_json(self.settings.effective_state_bucket, self.settings.r2_brief_key)
@@ -138,3 +240,12 @@ class R2Storage:
             self.settings.r2_brief_key,
             brief.model_dump(),
         )
+
+
+def create_storage(settings: Settings) -> VercelBlobStorage | R2Storage | None:
+    """Returns VercelBlobStorage when BLOB_READ_WRITE_TOKEN is set, else R2Storage."""
+    if settings.has_blob_credentials():
+        return VercelBlobStorage(settings)
+    if settings.has_r2_credentials():
+        return R2Storage(settings)
+    return None

@@ -44,7 +44,8 @@ class Settings(BaseModel):
     auto_refresh_token: bool = False
     graph_api_version: str = "v22.0"
 
-    # Cloudflare R2
+    # Vercel Blob (zero-card default) or Cloudflare R2
+    blob_read_write_token: str = ""
     r2_account_id: str = ""
     r2_access_key_id: str = ""
     r2_secret_access_key: str = ""
@@ -105,6 +106,9 @@ class Settings(BaseModel):
     def has_ig_credentials(self) -> bool:
         return bool(self.ig_access_token and self.ig_user_id)
 
+    def has_blob_credentials(self) -> bool:
+        return bool(self.blob_read_write_token)
+
     def has_r2_credentials(self) -> bool:
         return bool(
             self.r2_account_id
@@ -114,22 +118,20 @@ class Settings(BaseModel):
             and self.r2_public_base_url
         )
 
+    def has_storage_credentials(self) -> bool:
+        return self.has_blob_credentials() or self.has_r2_credentials()
+
     def validate_live_requirements(self) -> None:
         """Validates all required environment variables before a live publish."""
         missing: list[str] = []
-        checks = {
-            "GEMINI_API_KEY": self.gemini_api_key,
-            "IG_ACCESS_TOKEN": self.ig_access_token,
-            "IG_USER_ID": self.ig_user_id,
-            "R2_ACCOUNT_ID": self.r2_account_id,
-            "R2_ACCESS_KEY_ID": self.r2_access_key_id,
-            "R2_SECRET_ACCESS_KEY": self.r2_secret_access_key,
-            "R2_BUCKET_NAME": self.r2_bucket_name,
-            "R2_PUBLIC_BASE_URL": self.r2_public_base_url,
-        }
-        for name, val in checks.items():
-            if not val:
-                missing.append(name)
+        if not self.gemini_api_key:
+            missing.append("GEMINI_API_KEY")
+        if not self.ig_access_token:
+            missing.append("IG_ACCESS_TOKEN")
+        if not self.ig_user_id:
+            missing.append("IG_USER_ID")
+        if not self.has_storage_credentials():
+            missing.append("BLOB_READ_WRITE_TOKEN (or R2_* credentials)")
         if missing:
             raise ValueError(
                 "Missing required environment variables for live publishing: "
@@ -185,6 +187,7 @@ def load_settings(
         auto_refresh_token=os.environ.get("AUTO_REFRESH_TOKEN", "false").strip().lower()
         in {"1", "true", "yes", "on"},
         graph_api_version=os.environ.get("GRAPH_API_VERSION", "v22.0").strip() or "v22.0",
+        blob_read_write_token=os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip(),
         r2_account_id=os.environ.get("R2_ACCOUNT_ID", "").strip(),
         r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
         r2_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
