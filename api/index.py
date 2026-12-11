@@ -105,45 +105,12 @@ def execute_autopost(
             update={"ig_user_id": resolved_ig_id, "ig_access_token": active_token}
         )
 
-    brief: PerformanceBrief
-    if settings.has_ig_credentials() and settings.gemini_api_key:
-        brief = audit_performance(settings, previous_brief=cached_brief)
-        if storage is not None and not dry_run:
-            storage.save_performance_brief(brief)
-    else:
-        brief = cached_brief or build_default_brief(settings.niche_name)
-
-    trends = collect_daily_trends(
-        settings=settings,
-        state=state,
-        allow_network=not (dry_run and not settings.gemini_api_key),
-    )
-
-    package: PostPackage
-    if settings.gemini_api_key:
-        package = plan_post(
-            settings=settings,
-            trends=trends,
-            brief=brief,
-            preferred_post_type=post_type,
-            theme=theme,
-            recent_headlines=state.get("recent_headlines", []),
-        )
-    elif dry_run:
-        package = build_offline_sample_package(
-            niche_name=settings.niche_name,
-            post_type=post_type or "carousel",
-        )
-    else:
-        raise ValueError("GEMINI_API_KEY is required in live mode.")
+    if mode is None and slot == 2:
+        mode = "valorant_meme"
 
     run_id = uuid.uuid4().hex[:10]
     work_dir = settings.temp_dir / run_id
     slides_out_dir = work_dir / "slides"
-    used_image_ids = set(state.get("used_image_ids", []))
-
-    if mode is None and slot == 2:
-        mode = "valorant_meme"
 
     # Optional Valorant Photobash Meme Carousel Mode (@peizann-inspired)
     if mode == "valorant_meme":
@@ -183,6 +150,40 @@ def execute_autopost(
             "post_type": "carousel",
             "slide_count": 3,
         }
+
+    brief: PerformanceBrief
+    if settings.has_ig_credentials() and settings.gemini_api_key:
+        brief = audit_performance(settings, previous_brief=cached_brief)
+        if storage is not None and not dry_run:
+            storage.save_performance_brief(brief)
+    else:
+        brief = cached_brief or build_default_brief(settings.niche_name)
+
+    trends = collect_daily_trends(
+        settings=settings,
+        state=state,
+        allow_network=not (dry_run and not settings.gemini_api_key),
+    )
+
+    package: PostPackage
+    if settings.gemini_api_key:
+        package = plan_post(
+            settings=settings,
+            trends=trends,
+            brief=brief,
+            preferred_post_type=post_type,
+            theme=theme,
+            recent_headlines=state.get("recent_headlines", []),
+        )
+    elif dry_run:
+        package = build_offline_sample_package(
+            niche_name=settings.niche_name,
+            post_type=post_type or "carousel",
+        )
+    else:
+        raise ValueError("GEMINI_API_KEY is required in live mode.")
+
+    used_image_ids = set(state.get("used_image_ids", []))
 
     sourced = source_visuals_for_slides(
         prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
