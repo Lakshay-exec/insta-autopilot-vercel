@@ -100,24 +100,59 @@ def _generate_gemini_imagen(
         return None
     client = genai.Client(api_key=api_key)
     styled_prompt = (
-        f"{prompt}. Editorial photography, minimalist composition, clean lighting, "
+        f"{prompt}. Editorial gaming photography, moody atmospheric lighting, "
         "no text, no watermark, no typography, high resolution."
     )
-    result = client.models.generate_images(
+    response = client.models.generate_content(
         model=model_name,
-        prompt=styled_prompt,
-        config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="3:4"),
+        contents=styled_prompt,
+        config=types.GenerateContentConfig(
+            response_modalities=["IMAGE"],
+            image_config=types.ImageConfig(aspect_ratio="3:4"),
+        ),
     )
-    if not result.generated_images:
+    for part in response.parts or []:
+        if getattr(part, "inline_data", None):
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            img = part.as_image()
+            img.save(str(dest_path))
+            return SourcedImage(
+                path=dest_path,
+                provider="gemini_image",
+                source_id=f"gemini:{dest_path.stem}",
+                is_ai_generated=True,
+            )
+    return None
+
+
+def _fetch_wallhaven_gaming(
+    query: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+) -> SourcedImage | None:
+    """Fetches clean SFW high-res PC/console gaming wallpapers from Wallhaven public API."""
+    short_query = " ".join(query.split()[:4]) or "gaming setup"
+    resp = requests.get(
+        "https://wallhaven.cc/api/v1/search",
+        headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+        params={"q": short_query, "categories": "110", "purity": "100", "sorting": "relevance"},
+        timeout=12,
+    )
+    if not resp.ok:
         return None
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    dest_path.write_bytes(result.generated_images[0].image.image_bytes)
-    return SourcedImage(
-        path=dest_path,
-        provider="gemini_imagen",
-        source_id=f"imagen:{dest_path.stem}",
-        is_ai_generated=True,
-    )
+    for item in resp.json().get("data", []):
+        wid = f"wallhaven:{item.get('id')}"
+        if wid in exclude_ids:
+            continue
+        img_url = item.get("path")
+        if not img_url:
+            continue
+        try:
+            _download_image(img_url, dest_path)
+            return SourcedImage(path=dest_path, provider="wallhaven", source_id=wid, is_ai_generated=False)
+        except Exception:
+            continue
+    return None
 
 
 def create_procedural_studio_backdrop(dest_path: Path, seed: int = 42) -> SourcedImage:
@@ -227,7 +262,7 @@ def _fetch_reddit_gaming_visual(
 def _provider_order(preferred: str) -> list[str]:
     if preferred in {"pexels", "unsplash", "gemini"}:
         return [preferred]
-    return ["pexels", "unsplash", "reddit_gaming", "openverse", "gemini"]
+    return ["pexels", "unsplash", "wallhaven", "openverse", "gemini"]
 
 
 def source_visuals_for_slides(
@@ -266,8 +301,8 @@ def source_visuals_for_slides(
                     sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
                 elif provider == "unsplash" and settings.unsplash_access_key:
                     sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)
-                elif provider == "reddit_gaming":
-                    sourced = _fetch_reddit_gaming_visual(prompt, dest_path, exclude)
+                elif provider == "wallhaven":
+                    sourced = _fetch_wallhaven_gaming(prompt, dest_path, exclude)
                 elif provider == "openverse":
                     sourced = _fetch_openverse_internet(prompt, dest_path, exclude)
                 elif provider == "gemini" and settings.gemini_api_key:

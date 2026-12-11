@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import time
 from typing import Any, Literal
 
 from google import genai
@@ -221,13 +222,31 @@ def plan_post(
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=PostPackage,
-            temperature=0.65,
-        ),
+    candidate_models = list(
+        dict.fromkeys([settings.gemini_model, "gemini-3.5-flash", "gemini-3.5-flash-lite"])
     )
-    return PostPackage.model_validate_json(response.text)
+    last_exc: Exception | None = None
+    for model_name in candidate_models:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=PostPackage,
+                        temperature=0.65,
+                    ),
+                )
+                return PostPackage.model_validate_json(response.text)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Planner call failed on %s (attempt %d): %s",
+                    model_name,
+                    attempt + 1,
+                    exc,
+                )
+                time.sleep(1.5 * (attempt + 1))
+
+    raise RuntimeError(f"Gemini content planning failed across fallback models: {last_exc}")

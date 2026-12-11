@@ -268,19 +268,23 @@ def audit_performance(
         "3-5 weak_patterns_to_avoid, and recommended_format_ratio (single vs carousel summing to 1.0)."
     )
 
-    client = genai.Client(api_key=settings.gemini_api_key)
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=PerformanceBrief,
-            temperature=0.3,
-        ),
-    )
+    try:
+        client = genai.Client(api_key=settings.gemini_api_key)
+        response = client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=PerformanceBrief,
+                temperature=0.3,
+            ),
+        )
 
-    brief = PerformanceBrief.model_validate_json(response.text)
-    brief.generated_at = datetime.now(timezone.utc).isoformat()
-    brief.posts_analyzed = len(records)
-    brief.avg_distribution_score = avg_score
-    return brief
+        brief = PerformanceBrief.model_validate_json(response.text)
+        brief.generated_at = datetime.now(timezone.utc).isoformat()
+        brief.posts_analyzed = len(records)
+        brief.avg_distribution_score = avg_score
+        return brief
+    except Exception as exc:
+        logger.warning("Gemini Insights audit failed (%s); using cached/default brief.", exc)
+        return previous_brief or build_default_brief(settings.niche_name)
