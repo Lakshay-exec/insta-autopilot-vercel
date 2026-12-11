@@ -22,9 +22,9 @@ logger = logging.getLogger(__name__)
 class SlideContent(BaseModel):
     """Structured copy and visual prompt for a single 1080x1350 slide."""
 
-    headline: str = Field(min_length=3, max_length=140)
-    body: str = Field(min_length=5, max_length=420)
-    accent_tag: str = Field(min_length=2, max_length=32)
+    headline: str = Field(min_length=3, max_length=120)
+    body: str = Field(default="", max_length=180)
+    accent_tag: str = Field(min_length=2, max_length=24)
     visual_prompt: str = Field(min_length=5, max_length=300)
 
     @field_validator("accent_tag")
@@ -195,9 +195,13 @@ def plan_post(
 
     target_type = preferred_post_type or choose_post_type(brief)
     slide_guidance = (
-        "Generate exactly 1 high-impact minimalist quote/editorial card slide."
+        "Generate exactly 1 ultra-clean, story-worthy gaming quote, 2 AM thought, or relatable dry-humor meme.\n"
+        "- headline: 6 to 18 words MAX. Must hit instantly so people want to share it to their Instagram Story or send to their gaming duo.\n"
+        "- body: leave empty '' OR a single razor-sharp punchline under 10 words."
         if target_type == "single"
-        else "Generate 4 to 6 crisp carousel slides (Slide 1 = punchy cover hook, Slides 2..N = structured insights)."
+        else "Generate 4 crisp, fast-paced carousel slides.\n"
+        "- Slide 1 (cover): punchy 4-8 word hook + 1-line subtext.\n"
+        "- Slides 2..4: short relatable gaming truths/quotes/memes (headline <= 10 words, body <= 18 words). Zero long paragraphs."
     )
     trend_payload = [
         {"title": t.title, "summary": t.summary, "source": t.source, "url": t.url}
@@ -211,14 +215,13 @@ def plan_post(
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
-        f"- Pick the strongest unused PC or console gaming topic (no mobile games) and set post_type='{target_type}'.\n"
-        "- Tone & Style: Blend sharp gaming quotes, clutch mentality, or dry-humor relatable gaming memes "
-        "in a clean, premium editorial layout (no cringe all-caps spam or generic corporate phrasing).\n"
+        f"- Pick the strongest unused PC or console gaming topic (Valorant, CS2, Elden Ring, GTA, PC setups, ranked duo life — NO mobile games) and set post_type='{target_type}'.\n"
+        "- Tone & Style: Minimalist, aesthetic, witty, relatable. Write like real gamer thoughts people repost to Instagram Stories, save, or send to their duo. Never sound like an article, blog summary, or AI.\n"
         f"- {slide_guidance}\n"
-        "- Each slide MUST have: headline, body, accent_tag (1-2 uppercase words like VALORANT, RANKED, PC MASTER, CLUTCH), "
-        "visual_prompt (clean gaming setup, tactical shooter aesthetic, neon-lit PC rig, or game-world atmosphere—NO text in image).\n"
-        "- Caption must open with a relatable hook and end with a save/share or tag-your-duo CTA.\n"
-        "- Include 5-8 lowercase hashtags starting with #."
+        "- accent_tag: 1-2 short uppercase words (e.g. '2 AM', 'VALORANT', 'RANKED', 'PC LIFE', 'DUO').\n"
+        "- visual_prompt: dark, moody, minimalist gaming setup, neon tactical aesthetic, or atmospheric PC/console scene with NO text in image.\n"
+        "- caption: 1-2 short casual lowercase lines that make people tag their duo or share to their story.\n"
+        "- Include 5-7 relevant lowercase hashtags starting with #."
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)

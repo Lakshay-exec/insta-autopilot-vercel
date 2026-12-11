@@ -140,54 +140,41 @@ def _apply_readability_scrim(base: Image.Image, mode: str) -> Image.Image:
     return Image.alpha_composite(base.convert("RGBA"), scrim_img)
 
 
-def _draw_top_bar(
+def _draw_minimal_top_bar(
     draw: ImageDraw.ImageDraw,
     accent_tag: str,
     slide_index: int,
     total_slides: int,
     mono_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    centered_tag: bool = False,
 ) -> int:
-    """Draws the top accent pill, slide counter (01 / 05), and optional carousel progress bar."""
-    tag_text = accent_tag.upper()
-    tag_bbox = draw.textbbox((0, 0), tag_text, font=mono_font)
-    tag_w = tag_bbox[2] - tag_bbox[0]
-    tag_h = tag_bbox[3] - tag_bbox[1]
+    """Draws an understated, borderless editorial eyebrow and optional carousel progress."""
+    tag_text = "  ".join(accent_tag.upper()) if len(accent_tag) <= 10 else accent_tag.upper()
+    if centered_tag:
+        bbox = draw.textbbox((0, 0), tag_text, font=mono_font)
+        tw = bbox[2] - bbox[0]
+        draw.text(
+            ((TARGET_WIDTH - tw) // 2, SAFE_TOP + 8),
+            tag_text,
+            font=mono_font,
+            fill=(228, 186, 111, 215),
+        )
+        return SAFE_TOP + 48
 
-    pill_h = tag_h + 24
-    pill_w = tag_w + 60
-    draw.rounded_rectangle(
-        (SAFE_X, SAFE_TOP, SAFE_X + pill_w, SAFE_TOP + pill_h),
-        radius=999,
-        fill=COLOR_ACCENT_BG,
-        outline=COLOR_ACCENT_BORDER,
-        width=2,
-    )
-    dot_y = SAFE_TOP + pill_h // 2
-    draw.ellipse((SAFE_X + 20, dot_y - 4, SAFE_X + 28, dot_y + 4), fill=COLOR_ACCENT)
-    draw.text((SAFE_X + 38, SAFE_TOP + 10), tag_text, font=mono_font, fill=COLOR_ACCENT)
-
+    draw.text((SAFE_X, SAFE_TOP + 8), tag_text, font=mono_font, fill=(228, 186, 111, 220))
     counter_text = f"{slide_index:02d} / {total_slides:02d}"
     cnt_bbox = draw.textbbox((0, 0), counter_text, font=mono_font)
     cnt_w = cnt_bbox[2] - cnt_bbox[0]
-    cnt_pill_w = cnt_w + 40
-    cnt_x = TARGET_WIDTH - SAFE_X - cnt_pill_w
-    draw.rounded_rectangle(
-        (cnt_x, SAFE_TOP, cnt_x + cnt_pill_w, SAFE_TOP + pill_h),
-        radius=999,
-        fill=COLOR_PILL_BG,
-        outline=COLOR_HAIRLINE,
-        width=2,
-    )
     draw.text(
-        (cnt_x + 20, SAFE_TOP + 10),
+        (TARGET_WIDTH - SAFE_X - cnt_w, SAFE_TOP + 8),
         counter_text,
         font=mono_font,
-        fill=COLOR_TEXT_SECONDARY,
+        fill=COLOR_TEXT_MUTED,
     )
 
-    bottom_y = SAFE_TOP + pill_h
+    bottom_y = SAFE_TOP + 44
     if total_slides > 1:
-        bar_y = bottom_y + 24
+        bar_y = bottom_y + 16
         gap = 10
         seg_w = (CONTENT_WIDTH - gap * (total_slides - 1)) / total_slides
         for i in range(1, total_slides + 1):
@@ -196,11 +183,11 @@ def _draw_top_bar(
             if i == slide_index:
                 seg_color = COLOR_ACCENT
             elif i < slide_index:
-                seg_color = (247, 245, 240, 165)
+                seg_color = (247, 245, 240, 145)
             else:
-                seg_color = (247, 245, 240, 56)
-            draw.rounded_rectangle((x0, bar_y, x1, bar_y + 5), radius=3, fill=seg_color)
-        bottom_y = bar_y + 5
+                seg_color = (247, 245, 240, 42)
+            draw.rounded_rectangle((x0, bar_y, x1, bar_y + 3), radius=2, fill=seg_color)
+        bottom_y = bar_y + 3
 
     return bottom_y
 
@@ -249,53 +236,75 @@ def render_slide_image(
     ui_layer = Image.new("RGBA", (TARGET_WIDTH, TARGET_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ui_layer)
 
-    serif_headline = _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=78)
-    serif_numeral = _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=96)
-    sans_cover = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=84, weight=800)
+    serif_headline = _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=76)
+    serif_numeral = _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=88)
+    sans_cover = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=82, weight=800)
     sans_slide_h = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=60, weight=700)
-    sans_body = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=34, weight=400)
-    mono_ui = _load_font(settings.fonts_dir, "JetBrainsMono.ttf", size=20, weight=500)
-
-    top_end_y = _draw_top_bar(draw, slide.accent_tag, slide_index, total_slides, mono_ui)
-    cta_label = (
-        "SWIPE ->"
-        if mode == "cover"
-        else ("SAVE FOR LATER" if slide_index == total_slides else "NEXT ->")
-    )
-    footer_top_y = _draw_bottom_bar(draw, settings.brand_handle, cta_label, mono_ui)
+    sans_body = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=32, weight=400)
+    mono_ui = _load_font(settings.fonts_dir, "JetBrainsMono.ttf", size=19, weight=500)
 
     if mode == "quote":
-        headline_lines = wrap_text(draw, slide.headline, serif_headline, CONTENT_WIDTH)
-        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 40)
-        h_height = _measure_multiline_height(draw, headline_lines, serif_headline, 1.14)
-        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.42)
-        block_h = 80 + h_height + 28 + b_height
-        start_y = max(top_end_y + 40, footer_top_y - 56 - block_h)
+        # Subtle editorial inner hairline frame
+        draw.rectangle(
+            (42, 42, TARGET_WIDTH - 42, TARGET_HEIGHT - 42),
+            outline=(247, 245, 240, 26),
+            width=1,
+        )
+        top_end_y = _draw_minimal_top_bar(
+            draw, slide.accent_tag, slide_index, total_slides, mono_ui, centered_tag=True
+        )
+        handle_bbox = draw.textbbox((0, 0), settings.brand_handle, font=mono_ui)
+        hw = handle_bbox[2] - handle_bbox[0]
+        draw.text(
+            ((TARGET_WIDTH - hw) // 2, TARGET_HEIGHT - SAFE_BOTTOM + 8),
+            settings.brand_handle,
+            font=mono_ui,
+            fill=(247, 245, 240, 130),
+        )
 
-        draw.text((SAFE_X, start_y), "\u201c", font=serif_numeral, fill=COLOR_ACCENT)
-        next_y = _draw_multiline(
-            draw,
-            (SAFE_X, start_y + 72),
-            headline_lines,
-            serif_headline,
-            COLOR_TEXT_PRIMARY,
-            line_height_ratio=1.14,
-            shadow=True,
+        quote_font = (
+            _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=68)
+            if len(slide.headline) > 75
+            else serif_headline
         )
-        _draw_multiline(
-            draw,
-            (SAFE_X, next_y + 24),
-            body_lines,
-            sans_body,
-            COLOR_TEXT_SECONDARY,
-            line_height_ratio=1.42,
-        )
+        headline_lines = wrap_text(draw, slide.headline, quote_font, CONTENT_WIDTH - 60)
+        h_height = _measure_multiline_height(draw, headline_lines, quote_font, 1.15)
+        body_text = slide.body.strip()
+        body_lines = wrap_text(draw, body_text, sans_body, CONTENT_WIDTH - 100) if body_text else []
+        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.4) if body_lines else 0
+
+        total_block = h_height + (34 + b_height if b_height else 0)
+        avail_center = top_end_y + ((TARGET_HEIGHT - SAFE_BOTTOM - 24 - top_end_y) - total_block) // 2
+
+        sample_bbox = draw.textbbox((0, 0), "Ag", font=quote_font)
+        step_h = int(round(max(12, sample_bbox[3] - sample_bbox[1]) * 1.15))
+        cy = avail_center
+        for line in headline_lines:
+            lb = draw.textbbox((0, 0), line, font=quote_font)
+            lw = lb[2] - lb[0]
+            lx = (TARGET_WIDTH - lw) // 2
+            draw.text((lx, cy + 3), line, font=quote_font, fill=(0, 0, 0, 125))
+            draw.text((lx, cy), line, font=quote_font, fill=COLOR_TEXT_PRIMARY)
+            cy += step_h
+
+        if body_lines:
+            sample_b = draw.textbbox((0, 0), "Ag", font=sans_body)
+            step_b = int(round(max(12, sample_b[3] - sample_b[1]) * 1.4))
+            by = cy + 30
+            for line in body_lines:
+                lb = draw.textbbox((0, 0), line, font=sans_body)
+                lw = lb[2] - lb[0]
+                lx = (TARGET_WIDTH - lw) // 2
+                draw.text((lx, by), line, font=sans_body, fill=(247, 245, 240, 185))
+                by += step_b
 
     elif mode == "cover":
+        top_end_y = _draw_minimal_top_bar(draw, slide.accent_tag, slide_index, total_slides, mono_ui)
+        footer_top_y = _draw_bottom_bar(draw, settings.brand_handle, "SWIPE ->", mono_ui)
         headline_lines = wrap_text(draw, slide.headline.replace("*", ""), sans_cover, CONTENT_WIDTH)
-        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 40)
+        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 40) if slide.body.strip() else []
         h_height = _measure_multiline_height(draw, headline_lines, sans_cover, 1.12)
-        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.38)
+        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.38) if body_lines else 0
 
         available_mid = (footer_top_y - b_height - 56) - (top_end_y + 40)
         cover_y = top_end_y + 40 + max(0, (available_mid - h_height) // 2)
@@ -308,45 +317,50 @@ def render_slide_image(
             line_height_ratio=1.12,
             shadow=True,
         )
-        _draw_multiline(
-            draw,
-            (SAFE_X, footer_top_y - 36 - b_height),
-            body_lines,
-            sans_body,
-            COLOR_TEXT_SECONDARY,
-            line_height_ratio=1.38,
-            shadow=True,
-        )
+        if body_lines:
+            _draw_multiline(
+                draw,
+                (SAFE_X, footer_top_y - 36 - b_height),
+                body_lines,
+                sans_body,
+                COLOR_TEXT_SECONDARY,
+                line_height_ratio=1.38,
+                shadow=True,
+            )
 
     else:
+        top_end_y = _draw_minimal_top_bar(draw, slide.accent_tag, slide_index, total_slides, mono_ui)
+        cta_label = "SAVE FOR LATER" if slide_index == total_slides else "NEXT ->"
+        footer_top_y = _draw_bottom_bar(draw, settings.brand_handle, cta_label, mono_ui)
         headline_lines = wrap_text(draw, slide.headline, sans_slide_h, CONTENT_WIDTH)
-        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 30)
+        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 30) if slide.body.strip() else []
         h_height = _measure_multiline_height(draw, headline_lines, sans_slide_h, 1.16)
-        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.44)
-        block_h = 105 + h_height + 54 + b_height
+        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.44) if body_lines else 0
+        block_h = 100 + h_height + (54 + b_height if b_height else 0)
         available = footer_top_y - top_end_y
         start_y = top_end_y + max(36, (available - block_h) // 2)
 
         draw.text((SAFE_X, start_y), f"{slide_index:02d}", font=serif_numeral, fill=COLOR_ACCENT)
         next_y = _draw_multiline(
             draw,
-            (SAFE_X, start_y + 102),
+            (SAFE_X, start_y + 96),
             headline_lines,
             sans_slide_h,
             COLOR_TEXT_PRIMARY,
             line_height_ratio=1.16,
             shadow=True,
         )
-        rule_y = next_y + 22
-        draw.rounded_rectangle((SAFE_X, rule_y, SAFE_X + 92, rule_y + 4), radius=2, fill=COLOR_ACCENT)
-        _draw_multiline(
-            draw,
-            (SAFE_X, rule_y + 30),
-            body_lines,
-            sans_body,
-            COLOR_TEXT_SECONDARY,
-            line_height_ratio=1.44,
-        )
+        if body_lines:
+            rule_y = next_y + 22
+            draw.rounded_rectangle((SAFE_X, rule_y, SAFE_X + 72, rule_y + 3), radius=2, fill=COLOR_ACCENT)
+            _draw_multiline(
+                draw,
+                (SAFE_X, rule_y + 28),
+                body_lines,
+                sans_body,
+                COLOR_TEXT_SECONDARY,
+                line_height_ratio=1.44,
+            )
 
     return Image.alpha_composite(canvas, ui_layer).convert("RGB")
 
