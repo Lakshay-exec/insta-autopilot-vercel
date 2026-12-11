@@ -125,6 +125,7 @@ def execute_autopost(
             brief=brief,
             preferred_post_type=post_type,
             theme=theme,
+            recent_headlines=state.get("recent_headlines", []),
         )
     elif dry_run:
         package = build_offline_sample_package(
@@ -220,6 +221,9 @@ def execute_autopost(
     record_topic_in_state(state, package.topic_title, package.topic_url)
     state["last_post_at"] = pub_result.published_at
     state["used_image_ids"] = (list(used_image_ids) + [item.source_id for item in sourced])[-300:]
+    state["recent_headlines"] = (
+        list(state.get("recent_headlines", [])) + [s.headline for s in package.slides]
+    )[-120:]
     published_history = list(state.get("published_posts", []))
     published_history.append(
         {

@@ -190,6 +190,7 @@ def plan_post(
     brief: PerformanceBrief | None = None,
     preferred_post_type: Literal["single", "carousel"] | None = None,
     theme: str | None = None,
+    recent_headlines: list[str] | None = None,
 ) -> PostPackage:
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY is required for Gemini content planning.")
@@ -211,25 +212,39 @@ def plan_post(
     brief_json = brief.model_dump_json(indent=2) if brief else "{}"
 
     theme_instruction = f"- Required Theme/Vibe for this post: {theme}\n" if theme else ""
+    banned_block = ""
+    if recent_headlines:
+        recent_sample = recent_headlines[-40:]
+        banned_block = (
+            "ALREADY POSTED HEADLINES (DO NOT repeat or rephrase any of these):\n"
+            + json.dumps(recent_sample, indent=2)
+            + "\n\n"
+        )
+
     prompt = (
         f"You are creating an Instagram feed post (static photo or carousel ONLY—never a Reel) "
         f"for the niche: {settings.niche_name}.\n"
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
+        f"{banned_block}"
         f"{theme_instruction}"
-        f"- Pick a fresh PC or console game angle (rotate across Valorant, Elden Ring, Cyberpunk 2077, Counter-Strike 2, Red Dead Redemption 2, Ghost of Tsushima, GTA, God of War, or general PC/console life — NO mobile games) and set post_type='{target_type}'.\n"
-        "- Mix up the vibe naturally: dry-humor relatable duo/ranked memes, 2 AM gaming thoughts, or raw clutch/perseverance quotes people repost to Instagram Stories or send to their duo. Never sound like an article or AI.\n"
+        f"- Pick a fresh PC or console game angle (rotate across Valorant, Elden Ring, Cyberpunk 2077, Counter-Strike 2, Red Dead Redemption 2, Ghost of Tsushima, GTA, God of War — NO mobile games) and set post_type='{target_type}'.\n"
+        "- BANNED CLICHES: Never use 'one last game', '2 AM', '3 AM', 'refuses to log off', or 'mental breakdown'. Write completely fresh, specific thoughts.\n"
+        "- Tone & Voice: Sound like a real person writing short, genuine thoughts people screenshot for Stories or send to friends. Examples of the right voice:\n"
+        "  * 'Nothing humbles a confident team faster than someone saying it is winnable down 2-11.'\n"
+        "  * 'Funny how a game teaches you more about staying calm under pressure than real life ever did.'\n"
+        "  * 'Losing ten times in a row just means you are one adjustment away from figuring it out.'\n"
         f"- {slide_guidance}\n"
-        "- accent_tag: 1-2 short uppercase words (e.g. '2 AM', 'VALORANT', 'RANKED', 'PC LIFE', 'DUO').\n"
-        "- visual_prompt: name a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night', 'Elden Ring tarnished bonfire', 'Cyberpunk 2077 Night City rain', 'Ghost of Tsushima samurai', 'Red Dead Redemption 2 sunset', 'Counter Strike 2') with NO text in image.\n"
-        "- caption: 1-2 short casual lowercase lines that make people tag their duo or share to their story.\n"
+        "- accent_tag: 1-2 short uppercase words.\n"
+        "- visual_prompt: MUST pair the exact slide text with a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night dark sky', 'Elden Ring tarnished standing alone dark sky', 'Cyberpunk 2077 V night city rain', 'Ghost of Tsushima samurai silhouette', 'Red Dead Redemption 2 Arthur Morgan sunset') with NO text in image.\n"
+        "- caption: 1 short, natural lowercase line that feels genuinely human (no robotic 'tag your duo' spam on every post).\n"
         "- Include 5-7 relevant lowercase hashtags starting with #."
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)
     candidate_models = list(
-        dict.fromkeys([settings.gemini_model, "gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        dict.fromkeys([settings.gemini_model, "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"])
     )
     last_exc: Exception | None = None
     for model_name in candidate_models:
@@ -241,7 +256,7 @@ def plan_post(
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=PostPackage,
-                        temperature=0.65,
+                        temperature=0.92,
                     ),
                 )
                 return PostPackage.model_validate_json(response.text)

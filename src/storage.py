@@ -32,6 +32,7 @@ def default_state() -> dict[str, Any]:
         "seen_urls": [],
         "seen_topic_hashes": [],
         "recent_topics": [],
+        "recent_headlines": [],
         "used_image_ids": [],
         "published_posts": [],
         "replied_comment_ids": [],
@@ -40,7 +41,7 @@ def default_state() -> dict[str, Any]:
 
 def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
     sanitized = dict(state)
-    for key in ("seen_urls", "recent_topics", "used_image_ids", "replied_comment_ids"):
+    for key in ("seen_urls", "recent_topics", "recent_headlines", "used_image_ids", "replied_comment_ids"):
         if isinstance(sanitized.get(key), list):
             sanitized[key] = sanitized[key][-300:]
     if isinstance(sanitized.get("seen_topic_hashes"), list):
