@@ -1,0 +1,218 @@
+"""Environment configuration and niche settings loader with validation."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field, field_validator
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+class Settings(BaseModel):
+    """Validated runtime settings for Vercel serverless execution."""
+
+    project_root: Path
+    assets_dir: Path
+    luts_dir: Path
+    fonts_dir: Path
+    temp_dir: Path
+
+    # Vercel Cron & Webhook Auth
+    cron_secret: str = ""
+    webhook_verify_token: str = ""
+
+    # Gemini AI
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_imagen_model: str = "imagen-3.0-generate-002"
+
+    # Meta / Instagram Graph API v22.0
+    ig_access_token: str = ""
+    ig_user_id: str = ""
+    ig_username: str = ""
+    meta_app_id: str = ""
+    meta_app_secret: str = ""
+    auto_refresh_token: bool = False
+    graph_api_version: str = "v22.0"
+
+    # Cloudflare R2
+    r2_account_id: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket_name: str = ""
+    r2_state_bucket_name: str = ""
+    r2_public_base_url: str = ""
+    r2_state_key: str = "private/state.json"
+    r2_brief_key: str = "private/performance_brief.json"
+    r2_slides_prefix: str = "tmp/slides"
+
+    # Image Sourcing
+    image_provider: Literal["auto", "pexels", "unsplash", "gemini"] = "auto"
+    pexels_api_key: str = ""
+    unsplash_access_key: str = ""
+
+    # Niche & Creative Strategy
+    niche_name: str = "Minimalist Productivity, Deep Work & Digital Craft"
+    brand_handle: str = "@insta.autopilot"
+    brand_persona: str = (
+        "Sharp, minimalist editorial curator sharing actionable insights on focus, "
+        "systems, and visual craft. Direct, calm, never sounds like corporate fluff."
+    )
+    rss_feeds: list[str] = Field(default_factory=list)
+    subreddits: list[str] = Field(default_factory=list)
+    topic_seeds: list[str] = Field(default_factory=list)
+
+    # Visual Finishing
+    lut_filename: str = ""
+    desaturation_factor: float = Field(default=0.88, ge=0.0, le=1.5)
+    vignette_strength: float = Field(default=0.38, ge=0.0, le=1.0)
+    grain_intensity: float = Field(default=0.025, ge=0.0, le=0.2)
+    min_post_interval_hours: float = Field(default=4.0, ge=0.0, le=168.0)
+
+    @field_validator("graph_api_version")
+    @classmethod
+    def _validate_graph_version(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned.startswith("v"):
+            cleaned = f"v{cleaned}"
+        return cleaned
+
+    @field_validator("brand_handle")
+    @classmethod
+    def _normalize_handle(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and not cleaned.startswith("@"):
+            return f"@{cleaned}"
+        return cleaned or "@insta.autopilot"
+
+    @property
+    def graph_base_url(self) -> str:
+        return f"https://graph.facebook.com/{self.graph_api_version}"
+
+    @property
+    def effective_state_bucket(self) -> str:
+        return self.r2_state_bucket_name or self.r2_bucket_name
+
+    def has_ig_credentials(self) -> bool:
+        return bool(self.ig_access_token and self.ig_user_id)
+
+    def has_r2_credentials(self) -> bool:
+        return bool(
+            self.r2_account_id
+            and self.r2_access_key_id
+            and self.r2_secret_access_key
+            and self.r2_bucket_name
+            and self.r2_public_base_url
+        )
+
+    def validate_live_requirements(self) -> None:
+        """Validates all required environment variables before a live publish."""
+        missing: list[str] = []
+        checks = {
+            "GEMINI_API_KEY": self.gemini_api_key,
+            "IG_ACCESS_TOKEN": self.ig_access_token,
+            "IG_USER_ID": self.ig_user_id,
+            "R2_ACCOUNT_ID": self.r2_account_id,
+            "R2_ACCESS_KEY_ID": self.r2_access_key_id,
+            "R2_SECRET_ACCESS_KEY": self.r2_secret_access_key,
+            "R2_BUCKET_NAME": self.r2_bucket_name,
+            "R2_PUBLIC_BASE_URL": self.r2_public_base_url,
+        }
+        for name, val in checks.items():
+            if not val:
+                missing.append(name)
+        if missing:
+            raise ValueError(
+                "Missing required environment variables for live publishing: "
+                + ", ".join(missing)
+            )
+
+
+def load_settings(
+    env_file: str | Path | None = None,
+    project_root: Path | None = None,
+) -> Settings:
+    """Loads environment variables and returns a validated Settings object."""
+    if env_file is not None:
+        load_dotenv(dotenv_path=Path(env_file), override=False)
+    else:
+        load_dotenv(override=False)
+
+    root = (project_root or Path(__file__).resolve().parent.parent).resolve()
+    temp_base = Path(os.environ.get("TEMP_DIR") or tempfile.gettempdir()) / "insta_autopilot"
+
+    default_seeds = [
+        "Deep work rituals for creative builders",
+        "Why visual hierarchy beats decoration",
+        "Designing frictionless daily systems",
+        "The hidden cost of context switching",
+    ]
+    default_subreddits = ["productivity", "minimalism", "design"]
+
+    provider_raw = os.environ.get("IMAGE_PROVIDER", "auto").strip().lower()
+    if provider_raw not in {"auto", "pexels", "unsplash", "gemini"}:
+        provider_raw = "auto"
+
+    ig_username = os.environ.get("IG_USERNAME", "").strip().lstrip("@")
+    default_handle = f"@{ig_username}" if ig_username else "@insta.autopilot"
+
+    return Settings(
+        project_root=root,
+        assets_dir=root / "assets",
+        luts_dir=root / "assets" / "luts",
+        fonts_dir=root / "assets" / "fonts",
+        temp_dir=temp_base,
+        cron_secret=os.environ.get("CRON_SECRET", "").strip(),
+        webhook_verify_token=os.environ.get("WEBHOOK_VERIFY_TOKEN", "").strip(),
+        gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
+        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_imagen_model=os.environ.get("GEMINI_IMAGEN_MODEL", "imagen-3.0-generate-002").strip()
+        or "imagen-3.0-generate-002",
+        ig_access_token=os.environ.get("IG_ACCESS_TOKEN", "").strip(),
+        ig_user_id=os.environ.get("IG_USER_ID", "").strip(),
+        ig_username=ig_username,
+        meta_app_id=os.environ.get("META_APP_ID", "").strip(),
+        meta_app_secret=os.environ.get("META_APP_SECRET", "").strip(),
+        auto_refresh_token=os.environ.get("AUTO_REFRESH_TOKEN", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
+        graph_api_version=os.environ.get("GRAPH_API_VERSION", "v22.0").strip() or "v22.0",
+        r2_account_id=os.environ.get("R2_ACCOUNT_ID", "").strip(),
+        r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
+        r2_secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
+        r2_bucket_name=os.environ.get("R2_BUCKET_NAME", "").strip(),
+        r2_state_bucket_name=os.environ.get("R2_STATE_BUCKET_NAME", "").strip(),
+        r2_public_base_url=os.environ.get("R2_PUBLIC_BASE_URL", "").strip().rstrip("/"),
+        r2_state_key=os.environ.get("R2_STATE_KEY", "private/state.json").strip() or "private/state.json",
+        r2_brief_key=os.environ.get("R2_BRIEF_KEY", "private/performance_brief.json").strip()
+        or "private/performance_brief.json",
+        r2_slides_prefix=os.environ.get("R2_SLIDES_PREFIX", "tmp/slides").strip("/") or "tmp/slides",
+        image_provider=provider_raw,  # type: ignore[arg-type]
+        pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
+        unsplash_access_key=os.environ.get("UNSPLASH_ACCESS_KEY", "").strip(),
+        niche_name=os.environ.get(
+            "NICHE_NAME", "Minimalist Productivity, Deep Work & Digital Craft"
+        ).strip(),
+        brand_handle=os.environ.get("BRAND_HANDLE", default_handle).strip(),
+        brand_persona=os.environ.get(
+            "BRAND_PERSONA",
+            "Sharp, minimalist editorial curator sharing actionable insights on focus, "
+            "systems, and visual craft. Direct, calm, never sounds like corporate fluff.",
+        ).strip(),
+        rss_feeds=_split_csv(os.environ.get("RSS_FEEDS")),
+        subreddits=_split_csv(os.environ.get("SUBREDDITS")) or default_subreddits,
+        topic_seeds=_split_csv(os.environ.get("TOPIC_SEEDS")) or default_seeds,
+        lut_filename=os.environ.get("LUT_FILENAME", "").strip(),
+        desaturation_factor=float(os.environ.get("DESATURATION_FACTOR", "0.88")),
+        vignette_strength=float(os.environ.get("VIGNETTE_STRENGTH", "0.38")),
+        grain_intensity=float(os.environ.get("GRAIN_INTENSITY", "0.025")),
+        min_post_interval_hours=float(os.environ.get("MIN_POST_INTERVAL_HOURS", "4.0")),
+    )

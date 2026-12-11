@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets & private runtime state (NEVER commit to Git!)
+.env
+.env.*
+!.env.example
+state.json
+performance_brief.json
+
+# Local temporary renders
+tmp/
+output/
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# Vercel
+.vercel/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/autopost?slot=1",
+      "schedule": "15 3 * * *"
+    },
+    {
+      "path": "/api/autopost?slot=2",
+      "schedule": "15 9 * * *"
+    },
+    {
+      "path": "/api/autopost?slot=3",
+      "schedule": "15 15 * * *"
+    },
+    {
+      "path": "/api/autopost?slot=4",
+      "schedule": "15 21 * * *"
+    }
+  ]
+}

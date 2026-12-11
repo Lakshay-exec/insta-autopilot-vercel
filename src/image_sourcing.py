@@ -1,0 +1,221 @@
+"""Background visual sourcing via Pexels, Unsplash, Gemini Imagen, or dry-run fallback."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import requests
+from google import genai
+from google.genai import types
+from PIL import Image, ImageDraw
+
+from src.config import Settings
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SourcedImage:
+    """Metadata for a sourced raw background visual before color grading."""
+
+    path: Path
+    provider: str
+    source_id: str
+    is_ai_generated: bool = False
+
+
+def _download_image(url: str, dest_path: Path) -> Path:
+    resp = requests.get(url, timeout=25)
+    resp.raise_for_status()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_bytes(resp.content)
+    return dest_path
+
+
+def _fetch_pexels(
+    query: str,
+    api_key: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+) -> SourcedImage | None:
+    if not api_key:
+        return None
+    resp = requests.get(
+        "https://api.pexels.com/v1/search",
+        headers={"Authorization": api_key},
+        params={"query": query, "orientation": "portrait", "per_page": 8},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    for photo in resp.json().get("photos", []):
+        pid = f"pexels:{photo.get('id')}"
+        if pid in exclude_ids:
+            continue
+        src = photo.get("src", {})
+        img_url = src.get("large2x") or src.get("original") or src.get("large")
+        if img_url:
+            _download_image(img_url, dest_path)
+            return SourcedImage(path=dest_path, provider="pexels", source_id=pid, is_ai_generated=False)
+    return None
+
+
+def _fetch_unsplash(
+    query: str,
+    access_key: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+) -> SourcedImage | None:
+    if not access_key:
+        return None
+    resp = requests.get(
+        "https://api.unsplash.com/search/photos",
+        headers={"Authorization": f"Client-ID {access_key}"},
+        params={"query": query, "orientation": "portrait", "per_page": 8},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    for photo in resp.json().get("results", []):
+        pid = f"unsplash:{photo.get('id')}"
+        if pid in exclude_ids:
+            continue
+        urls = photo.get("urls", {})
+        img_url = urls.get("regular") or urls.get("full")
+        if img_url:
+            _download_image(img_url, dest_path)
+            return SourcedImage(path=dest_path, provider="unsplash", source_id=pid, is_ai_generated=False)
+    return None
+
+
+def _generate_gemini_imagen(
+    prompt: str,
+    api_key: str,
+    model_name: str,
+    dest_path: Path,
+) -> SourcedImage | None:
+    if not api_key:
+        return None
+    client = genai.Client(api_key=api_key)
+    styled_prompt = (
+        f"{prompt}. Editorial photography, minimalist composition, clean lighting, "
+        "no text, no watermark, no typography, high resolution."
+    )
+    result = client.models.generate_images(
+        model=model_name,
+        prompt=styled_prompt,
+        config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="3:4"),
+    )
+    if not result.generated_images:
+        return None
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_bytes(result.generated_images[0].image.image_bytes)
+    return SourcedImage(
+        path=dest_path,
+        provider="gemini_imagen",
+        source_id=f"imagen:{dest_path.stem}",
+        is_ai_generated=True,
+    )
+
+
+def create_procedural_studio_backdrop(dest_path: Path, seed: int = 42) -> SourcedImage:
+    """Generates a moody editorial lighting gradient backdrop for offline dry-runs."""
+    width, height = 1080, 1350
+    y = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
+    x = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
+
+    rng = np.random.default_rng(seed)
+    cx = 0.38 + rng.uniform(-0.1, 0.24)
+    cy = 0.30 + rng.uniform(-0.08, 0.14)
+    glow = np.exp(-(((x - cx) ** 2) / 0.18 + ((y - cy) ** 2) / 0.24))
+
+    r = 26 + 98 * glow + 16 * (1.0 - y)
+    g = 32 + 76 * glow + 14 * (1.0 - y)
+    b = 42 + 54 * glow + 20 * y
+
+    rgb = np.stack([r, g, b], axis=-1).clip(0, 255).astype(np.uint8)
+    img = Image.fromarray(rgb, mode="RGB")
+    draw = ImageDraw.Draw(img, "RGBA")
+    draw.ellipse(
+        (int(width * 0.18), int(height * 0.14), int(width * 0.84), int(height * 0.62)),
+        outline=(230, 195, 130, 28),
+        width=2,
+    )
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(dest_path, format="PNG")
+    return SourcedImage(
+        path=dest_path,
+        provider="procedural_dry_run",
+        source_id=f"procedural:{seed}",
+        is_ai_generated=False,
+    )
+
+
+def _provider_order(preferred: str) -> list[str]:
+    if preferred in {"pexels", "unsplash", "gemini"}:
+        return [preferred]
+    return ["pexels", "unsplash", "gemini"]
+
+
+def source_visuals_for_slides(
+    prompts: Iterable[str],
+    settings: Settings,
+    work_dir: Path,
+    used_ids: set[str] | None = None,
+    sample_image: Path | None = None,
+    allow_offline_fallback: bool = False,
+) -> list[SourcedImage]:
+    exclude = set(used_ids or set())
+    results: list[SourcedImage] = []
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, prompt in enumerate(prompts, start=1):
+        dest_path = work_dir / f"raw_slide_{idx:02d}.png"
+
+        if sample_image is not None:
+            if not sample_image.exists():
+                raise FileNotFoundError(f"Sample image not found: {sample_image}")
+            Image.open(sample_image).convert("RGB").save(dest_path, format="PNG")
+            results.append(
+                SourcedImage(
+                    path=dest_path,
+                    provider="sample_image",
+                    source_id=f"sample:{sample_image.name}",
+                    is_ai_generated=False,
+                )
+            )
+            continue
+
+        sourced: SourcedImage | None = None
+        for provider in _provider_order(settings.image_provider):
+            try:
+                if provider == "pexels" and settings.pexels_api_key:
+                    sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
+                elif provider == "unsplash" and settings.unsplash_access_key:
+                    sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)
+                elif provider == "gemini" and settings.gemini_api_key:
+                    sourced = _generate_gemini_imagen(
+                        prompt, settings.gemini_api_key, settings.gemini_imagen_model, dest_path
+                    )
+            except Exception as exc:
+                logger.warning("Image sourcing via %s failed for slide %d: %s", provider, idx, exc)
+
+            if sourced is not None:
+                exclude.add(sourced.source_id)
+                break
+
+        if sourced is None:
+            if allow_offline_fallback:
+                sourced = create_procedural_studio_backdrop(dest_path, seed=40 + idx)
+            else:
+                raise RuntimeError(
+                    f"Unable to source background image for slide {idx}. "
+                    "Configure PEXELS_API_KEY, UNSPLASH_ACCESS_KEY, or GEMINI_API_KEY."
+                )
+
+        results.append(sourced)
+
+    return results

@@ -1,0 +1,230 @@
+"""Gemini 2.5 Flash structured-JSON content planner for single & carousel Instagram posts."""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+from typing import Any, Literal
+
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from src.config import Settings
+from src.insights import PerformanceBrief
+from src.trends import TrendItem
+
+logger = logging.getLogger(__name__)
+
+
+class SlideContent(BaseModel):
+    """Structured copy and visual prompt for a single 1080x1350 slide."""
+
+    headline: str = Field(min_length=3, max_length=140)
+    body: str = Field(min_length=5, max_length=420)
+    accent_tag: str = Field(min_length=2, max_length=32)
+    visual_prompt: str = Field(min_length=5, max_length=300)
+
+    @field_validator("accent_tag")
+    @classmethod
+    def _clean_tag(cls, value: str) -> str:
+        return " ".join(value.strip().upper().split())[:32]
+
+
+class PostPackage(BaseModel):
+    """Strict JSON post payload validated before Pillow rendering & Graph API publishing."""
+
+    topic_title: str = Field(min_length=3, max_length=200)
+    topic_url: str | None = None
+    post_type: Literal["single", "carousel"]
+    slides: list[SlideContent]
+    caption: str = Field(min_length=20, max_length=2000)
+    hashtags: list[str]
+    is_ai_generated: bool = False
+
+    @field_validator("hashtags")
+    @classmethod
+    def _validate_hashtags(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_tag in value:
+            token = "".join(ch for ch in raw_tag.strip() if ch.isalnum() or ch == "_")
+            if not token:
+                continue
+            tag = f"#{token.lower()}"
+            if tag not in seen:
+                seen.add(tag)
+                cleaned.append(tag)
+        if not (5 <= len(cleaned) <= 8):
+            raise ValueError(f"Expected 5-8 unique hashtags, got {len(cleaned)}.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_slides_for_post_type(self) -> "PostPackage":
+        if self.post_type == "single":
+            if len(self.slides) < 1:
+                raise ValueError("Single post requires 1 slide.")
+            if len(self.slides) > 1:
+                self.slides = [self.slides[0]]
+        else:
+            if not (3 <= len(self.slides) <= 10):
+                raise ValueError(
+                    f"Carousel post requires 3-10 slides, got {len(self.slides)}."
+                )
+        return self
+
+    def formatted_caption(self) -> str:
+        return f"{self.caption.strip()}\n\n{' '.join(self.hashtags)}"
+
+
+def parse_post_package(raw: str | dict[str, Any]) -> PostPackage:
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    return PostPackage.model_validate(data)
+
+
+def choose_post_type(
+    brief: PerformanceBrief | None,
+    rng: random.Random | None = None,
+) -> Literal["single", "carousel"]:
+    ratio = brief.recommended_format_ratio if brief else None
+    single_prob = ratio.single if ratio else 0.4
+    generator = rng or random.Random()
+    return "single" if generator.random() < single_prob else "carousel"
+
+
+def build_offline_sample_package(
+    niche_name: str,
+    post_type: Literal["single", "carousel"] = "carousel",
+) -> PostPackage:
+    """Deterministic editorial sample package for dry-run testing without Gemini API keys."""
+    if post_type == "single":
+        return PostPackage(
+            topic_title="Deep Focus Beats Constant Motion",
+            post_type="single",
+            slides=[
+                SlideContent(
+                    headline="Clarity comes from subtracting half your open tabs.",
+                    body=(
+                        "Most creative burnout isn't caused by hard work. "
+                        "It comes from fragmenting your attention across twelve half-started priorities."
+                    ),
+                    accent_tag="DEEP WORK",
+                    visual_prompt="Minimalist architectural concrete desk in soft moody morning light",
+                )
+            ],
+            caption=(
+                "Motion feels productive until you realize nothing actually shipped.\n\n"
+                "Pick one flagship problem before noon, close every unrelated tab, and protect 90 uninterrupted minutes.\n\n"
+                "Save this reminder for tomorrow morning's reset."
+            ),
+            hashtags=[
+                "#deepwork",
+                "#creativefocus",
+                "#minimalistworkflow",
+                "#designsystems",
+                "#intentionalwork",
+            ],
+            is_ai_generated=False,
+        )
+
+    return PostPackage(
+        topic_title=f"High-Signal Creative Systems in {niche_name}",
+        post_type="carousel",
+        slides=[
+            SlideContent(
+                headline="Why Your Best Work Needs Fewer Decisions",
+                body="A 4-step editorial framework to replace daily friction with calm creative output.",
+                accent_tag="SYSTEMS",
+                visual_prompt="Moody minimalist architect studio with warm sunbeam shadows",
+            ),
+            SlideContent(
+                headline="Eliminate setup tax before you sleep",
+                body=(
+                    "Leave your workspace staged for one specific task tonight. "
+                    "When morning friction drops near zero, deep focus starts in under three minutes."
+                ),
+                accent_tag="STEP 01",
+                visual_prompt="Minimalist dark oak desk with notebook and warm desk lamp",
+            ),
+            SlideContent(
+                headline="Protect your first ninety minutes",
+                body=(
+                    "Checking feeds first thing hands your cognitive bandwidth to other people's urgency. "
+                    "Build before you browse."
+                ),
+                accent_tag="STEP 02",
+                visual_prompt="Quiet sunlit coffee cup on concrete surface atmospheric shadows",
+            ),
+            SlideContent(
+                headline="Ship small, refine in public",
+                body=(
+                    "Drafts trapped in private folders never compound. "
+                    "Publish clean iterations, study what resonates, and sharpen the next cycle."
+                ),
+                accent_tag="STEP 03",
+                visual_prompt="Clean editorial design studio desk monochrome shadows",
+            ),
+        ],
+        caption=(
+            "Most people don't lack discipline—they wake up inside a high-friction environment.\n\n"
+            "Swipe through this 4-slide reset to reclaim your sharpest creative hours.\n\n"
+            "Save this carousel for your weekly review and share it with someone building under pressure."
+        ),
+        hashtags=[
+            "#deepwork",
+            "#minimalistdesign",
+            "#creativesystems",
+            "#focusrituals",
+            "#editorialcraft",
+            "#productivitymindset",
+        ],
+        is_ai_generated=False,
+    )
+
+
+def plan_post(
+    settings: Settings,
+    trends: list[TrendItem],
+    brief: PerformanceBrief | None = None,
+    preferred_post_type: Literal["single", "carousel"] | None = None,
+) -> PostPackage:
+    if not settings.gemini_api_key:
+        raise ValueError("GEMINI_API_KEY is required for Gemini content planning.")
+
+    target_type = preferred_post_type or choose_post_type(brief)
+    slide_guidance = (
+        "Generate exactly 1 high-impact minimalist quote/editorial card slide."
+        if target_type == "single"
+        else "Generate 4 to 6 crisp carousel slides (Slide 1 = punchy cover hook, Slides 2..N = structured insights)."
+    )
+    trend_payload = [
+        {"title": t.title, "summary": t.summary, "source": t.source, "url": t.url}
+        for t in trends[:8]
+    ]
+    brief_json = brief.model_dump_json(indent=2) if brief else "{}"
+
+    prompt = (
+        f"You are creating an Instagram feed post (static or carousel ONLY—never a Reel) "
+        f"for the niche: {settings.niche_name}.\n"
+        f"Brand Persona: {settings.brand_persona}\n\n"
+        f"Performance Brief:\n{brief_json}\n\n"
+        f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
+        f"- Pick the strongest unused topic and set post_type='{target_type}'.\n"
+        f"- {slide_guidance}\n"
+        "- Each slide MUST have: headline, body, accent_tag (1-2 uppercase words), visual_prompt (atmospheric photo description, NO text in image).\n"
+        "- Caption must open with a strong hook and end with a save/share CTA.\n"
+        "- Include 5-8 lowercase hashtags starting with #."
+    )
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    response = client.models.generate_content(
+        model=settings.gemini_model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=PostPackage,
+            temperature=0.65,
+        ),
+    )
+    return PostPackage.model_validate_json(response.text)
