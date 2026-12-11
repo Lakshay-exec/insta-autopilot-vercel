@@ -143,12 +143,17 @@ def _fetch_wallhaven_gaming(
         "counter strike",
         "sekiro",
     ]
-    for q in game_queries:
+    for idx_q, q in enumerate(game_queries):
         try:
             resp = requests.get(
                 "https://wallhaven.cc/api/v1/search",
                 headers={"User-Agent": "insta-autopilot-vercel/1.0"},
-                params={"q": q, "categories": "110", "purity": "100", "sorting": "favorites"},
+                params={
+                    "q": q,
+                    "categories": "110",
+                    "purity": "100",
+                    "sorting": "relevance" if idx_q == 0 else "favorites",
+                },
                 timeout=10,
             )
             if not resp.ok:

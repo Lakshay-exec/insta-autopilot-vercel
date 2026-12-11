@@ -153,10 +153,14 @@ def load_settings(
     temp_base = Path(os.environ.get("TEMP_DIR") or tempfile.gettempdir()) / "insta_autopilot"
 
     default_seeds = [
-        "Solo queue rank-up mindset in Valorant",
-        "Things only PC gamers understand at 2 AM",
-        "When your duo locks Reyna and bottom frags",
-        "Why aim training beats blaming your teammates",
+        "Valorant 2 AM duo queue mindset and dry-humor ranked memes",
+        "Elden Ring and Sekiro quotes about refusing to quit after 50 tries",
+        "Red Dead Redemption 2 and Ghost of Tsushima late-night peace",
+        "Things only PC gamers understand at 3 AM with one last match",
+        "Counter-Strike 2 and tactical shooter clutch mentality",
+        "Cyberpunk 2077 Night City thoughts on ambition and survival",
+        "When your duo locks Reyna and goes 4-17 in overtime",
+        "Console and PC games that taught us patience better than life",
     ]
     default_subreddits = ["VALORANT", "pcgaming", "gaming", "cs2"]
 
