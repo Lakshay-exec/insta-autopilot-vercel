@@ -189,6 +189,7 @@ def plan_post(
     trends: list[TrendItem],
     brief: PerformanceBrief | None = None,
     preferred_post_type: Literal["single", "carousel"] | None = None,
+    theme: str | None = None,
 ) -> PostPackage:
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY is required for Gemini content planning.")
@@ -209,12 +210,14 @@ def plan_post(
     ]
     brief_json = brief.model_dump_json(indent=2) if brief else "{}"
 
+    theme_instruction = f"- Required Theme/Vibe for this post: {theme}\n" if theme else ""
     prompt = (
         f"You are creating an Instagram feed post (static photo or carousel ONLY—never a Reel) "
         f"for the niche: {settings.niche_name}.\n"
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
+        f"{theme_instruction}"
         f"- Pick a fresh PC or console game angle (rotate across Valorant, Elden Ring, Cyberpunk 2077, Counter-Strike 2, Red Dead Redemption 2, Ghost of Tsushima, GTA, God of War, or general PC/console life — NO mobile games) and set post_type='{target_type}'.\n"
         "- Mix up the vibe naturally: dry-humor relatable duo/ranked memes, 2 AM gaming thoughts, or raw clutch/perseverance quotes people repost to Instagram Stories or send to their duo. Never sound like an article or AI.\n"
         f"- {slide_guidance}\n"

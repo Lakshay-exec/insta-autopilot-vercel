@@ -80,6 +80,7 @@ def execute_autopost(
     post_type: Literal["single", "carousel"] | None = None,
     sample_image: Path | None = None,
     force: bool = False,
+    theme: str | None = None,
 ) -> dict[str, Any]:
     """Runs the full research -> insights -> grade -> Pillow render -> R2 -> Graph API flow."""
     if not dry_run:
@@ -123,6 +124,7 @@ def execute_autopost(
             trends=trends,
             brief=brief,
             preferred_post_type=post_type,
+            theme=theme,
         )
     elif dry_run:
         package = build_offline_sample_package(
@@ -138,7 +140,7 @@ def execute_autopost(
     used_image_ids = set(state.get("used_image_ids", []))
 
     sourced = source_visuals_for_slides(
-        prompts=[s.visual_prompt for s in package.slides],
+        prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
         settings=settings,
         work_dir=work_dir / "raw",
         used_ids=used_image_ids,
@@ -259,6 +261,7 @@ def autopost(
     post_type: Literal["single", "carousel"] | None = Query(default=None),
     sample_image: str | None = Query(default=None),
     force: bool = Query(default=False),
+    theme: str | None = Query(default=None),
 ) -> dict[str, Any]:
     settings = load_settings()
     _authorize_cron(authorization, settings, dry_run=dry_run)
@@ -271,6 +274,7 @@ def autopost(
             post_type=post_type,
             sample_image=sample_path,
             force=force,
+            theme=theme,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

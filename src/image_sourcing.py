@@ -12,6 +12,7 @@ import requests
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw
+from pydantic import BaseModel, Field
 
 from src.config import Settings
 
@@ -125,13 +126,84 @@ def _generate_gemini_imagen(
     return None
 
 
+class _ImagePick(BaseModel):
+    selected_index: int = Field(ge=0)
+    reason: str = ""
+
+
+def _pick_best_candidate_with_gemini(
+    candidates: list[dict],
+    slide_context: str,
+    api_key: str,
+    model_name: str,
+) -> int:
+    """Uses Gemini multimodal vision to select the candidate image that best matches the text & upper-text composition."""
+    if not api_key or len(candidates) <= 1:
+        return 0
+
+    parts: list[types.Part | str] = [
+        (
+            f"You are an Instagram creative director. Pick the ONE candidate image (0 to {len(candidates) - 1}) "
+            f"that best fits this slide text and mood:\n\"{slide_context}\"\n\n"
+            "Selection rules:\n"
+            "1. Match the emotional tone, game world, and character mood of the text.\n"
+            "2. Prefer images with darker/cleaner space in the upper 45% so white headline text is super readable, "
+            "and the main character/subject sits cleanly in the lower 55%.\n"
+            "3. Avoid cluttered images with embedded logos or text.\n"
+            "Return JSON with selected_index."
+        )
+    ]
+    loaded_indices: list[int] = []
+    for idx, item in enumerate(candidates):
+        thumb_url = (item.get("thumbs") or {}).get("large") or (item.get("thumbs") or {}).get("small")
+        if not thumb_url:
+            continue
+        try:
+            t_resp = requests.get(thumb_url, timeout=6)
+            if t_resp.ok and t_resp.content:
+                parts.append(f"Candidate {len(loaded_indices)}:")
+                parts.append(types.Part.from_bytes(data=t_resp.content, mime_type="image/jpeg"))
+                loaded_indices.append(idx)
+        except Exception:
+            continue
+
+    if len(loaded_indices) <= 1:
+        return loaded_indices[0] if loaded_indices else 0
+
+    try:
+        client = genai.Client(api_key=api_key)
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=parts,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=_ImagePick,
+                temperature=0.2,
+            ),
+        )
+        pick = _ImagePick.model_validate_json(resp.text)
+        if 0 <= pick.selected_index < len(loaded_indices):
+            chosen = loaded_indices[pick.selected_index]
+            logger.info("Gemini Vision selected candidate %d (%s).", chosen, pick.reason[:100])
+            return chosen
+    except Exception as exc:
+        logger.debug("Gemini Vision image pick skipped (%s); using top candidate.", exc)
+    return loaded_indices[0]
+
+
 def _fetch_wallhaven_gaming(
     query: str,
     dest_path: Path,
     exclude_ids: set[str],
+    gemini_api_key: str = "",
+    gemini_model: str = "gemini-3.5-flash-lite",
 ) -> SourcedImage | None:
-    """Fetches clean SFW high-res PC/console game artwork & screenshots from Wallhaven."""
-    short_query = " ".join(query.split()[:3]) or "valorant"
+    """
+    Fetches clean SFW high-res PC/console game artwork from Wallhaven and uses
+    Gemini Vision to pick the best candidate matching the slide's text & framing.
+    """
+    visual_query = query.split("|", 1)[-1].strip()
+    short_query = " ".join(visual_query.split()[:3]) or "valorant"
     game_queries = [
         short_query,
         "valorant",
@@ -158,15 +230,29 @@ def _fetch_wallhaven_gaming(
             )
             if not resp.ok:
                 continue
-            for item in resp.json().get("data", []):
+            raw_items = [
+                item
+                for item in resp.json().get("data", [])
+                if f"wallhaven:{item.get('id')}" not in exclude_ids and item.get("path")
+            ]
+            if not raw_items:
+                continue
+
+            pool = raw_items[:6]
+            best_idx = _pick_best_candidate_with_gemini(
+                candidates=pool,
+                slide_context=query,
+                api_key=gemini_api_key,
+                model_name=gemini_model,
+            )
+            ordered = [pool[best_idx]] + [p for i, p in enumerate(pool) if i != best_idx]
+            for item in ordered:
                 wid = f"wallhaven:{item.get('id')}"
-                if wid in exclude_ids:
+                try:
+                    _download_image(item["path"], dest_path)
+                    return SourcedImage(path=dest_path, provider="wallhaven", source_id=wid, is_ai_generated=False)
+                except Exception:
                     continue
-                img_url = item.get("path")
-                if not img_url:
-                    continue
-                _download_image(img_url, dest_path)
-                return SourcedImage(path=dest_path, provider="wallhaven", source_id=wid, is_ai_generated=False)
         except Exception:
             continue
     return None
@@ -347,7 +433,13 @@ def source_visuals_for_slides(
                 elif provider == "unsplash" and settings.unsplash_access_key:
                     sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)
                 elif provider == "wallhaven":
-                    sourced = _fetch_wallhaven_gaming(prompt, dest_path, exclude)
+                    sourced = _fetch_wallhaven_gaming(
+                        prompt,
+                        dest_path,
+                        exclude,
+                        gemini_api_key=settings.gemini_api_key,
+                        gemini_model=settings.gemini_model,
+                    )
                 elif provider == "openverse":
                     sourced = _fetch_openverse_internet(prompt, dest_path, exclude)
                 elif provider == "freetogame":
