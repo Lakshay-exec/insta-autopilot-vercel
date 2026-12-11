@@ -35,6 +35,7 @@ from src.publisher import (  # noqa: E402
 from src.renderer import render_post_slides  # noqa: E402
 from src.storage import create_storage, default_state  # noqa: E402
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
+from src.valorant_meme import plan_valorant_meme, render_valorant_meme_carousel  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -81,6 +82,7 @@ def execute_autopost(
     sample_image: Path | None = None,
     force: bool = False,
     theme: str | None = None,
+    mode: str | None = None,
 ) -> dict[str, Any]:
     """Runs the full research -> insights -> grade -> Pillow render -> R2 -> Graph API flow."""
     if not dry_run:
@@ -139,6 +141,48 @@ def execute_autopost(
     work_dir = settings.temp_dir / run_id
     slides_out_dir = work_dir / "slides"
     used_image_ids = set(state.get("used_image_ids", []))
+
+    if mode is None and slot == 2:
+        mode = "valorant_meme"
+
+    # Optional Valorant Photobash Meme Carousel Mode (@peizann-inspired)
+    if mode == "valorant_meme":
+        meme_plan = plan_valorant_meme(settings)
+        rendered_slides = render_valorant_meme_carousel(meme_plan, settings, slides_out_dir)
+        caption = f"{meme_plan.caption.strip()}\n\n{' '.join(meme_plan.hashtags)}"
+        if dry_run:
+            return {
+                "status": "dry_run_complete",
+                "mode": "valorant_meme",
+                "slides": [str(p) for p in rendered_slides],
+            }
+        assert storage is not None
+        uploaded_keys: list[str] = []
+        public_urls: list[str] = []
+        try:
+            for sp in rendered_slides:
+                ok, pu = storage.upload_slide(sp, run_id=run_id)
+                uploaded_keys.append(ok)
+                public_urls.append(pu)
+            pub_res = publish_carousel_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                image_urls=public_urls,
+                caption=caption,
+                is_ai_generated=False,
+            )
+        finally:
+            storage.delete_objects(uploaded_keys)
+        state["last_post_at"] = pub_res.published_at
+        storage.save_state(state)
+        return {
+            "status": "published",
+            "mode": "valorant_meme",
+            "media_id": pub_res.media_id,
+            "post_type": "carousel",
+            "slide_count": 3,
+        }
 
     sourced = source_visuals_for_slides(
         prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
@@ -266,6 +310,7 @@ def autopost(
     sample_image: str | None = Query(default=None),
     force: bool = Query(default=False),
     theme: str | None = Query(default=None),
+    mode: str | None = Query(default=None),
 ) -> dict[str, Any]:
     settings = load_settings()
     _authorize_cron(authorization, settings, dry_run=dry_run)
@@ -279,6 +324,7 @@ def autopost(
             sample_image=sample_path,
             force=force,
             theme=theme,
+            mode=mode,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
