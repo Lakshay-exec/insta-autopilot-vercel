@@ -118,22 +118,19 @@ def _measure_multiline_height(
 
 
 def _apply_readability_scrim(base: Image.Image, mode: str) -> Image.Image:
-    """Composites a smooth linear gradient readability scrim onto the 1080x1350 canvas."""
+    """
+    Composites a smooth top-heavy dark gradient scrim across the upper ~50%
+    so white typography pops cleanly while the lower ~50% game artwork stays vibrant.
+    """
     y = np.linspace(0.0, 1.0, TARGET_HEIGHT, dtype=np.float32)[:, None]
 
-    if mode == "reading":
-        # Richer uniform scrim for multi-slide body text readability
-        alpha = np.interp(y, [0.0, 0.35, 0.70, 1.0], [192.0, 165.0, 178.0, 232.0])
-    elif mode == "cover":
-        alpha = np.interp(y, [0.0, 0.28, 0.58, 1.0], [175.0, 82.0, 108.0, 235.0])
-    else:
-        # Quote card editorial scrim
-        alpha = np.interp(y, [0.0, 0.26, 0.55, 1.0], [168.0, 68.0, 125.0, 240.0])
+    # Upper zone darkened cleanly for crisp white text; lower 45% kept clear for game art
+    alpha = np.interp(y, [0.0, 0.22, 0.44, 0.62, 1.0], [185.0, 195.0, 130.0, 35.0, 20.0])
 
     scrim_rgba = np.zeros((TARGET_HEIGHT, TARGET_WIDTH, 4), dtype=np.uint8)
     scrim_rgba[:, :, 0] = 8
     scrim_rgba[:, :, 1] = 10
-    scrim_rgba[:, :, 2] = 14
+    scrim_rgba[:, :, 2] = 15
     scrim_rgba[:, :, 3] = np.broadcast_to(alpha, (TARGET_HEIGHT, TARGET_WIDTH)).astype(np.uint8)
 
     scrim_img = Image.fromarray(scrim_rgba, mode="RGBA")
@@ -224,7 +221,14 @@ def render_slide_image(
     slide_index: int,
     total_slides: int,
 ) -> Image.Image:
-    """Composites a single 1080x1350 editorial slide using pure Pillow."""
+    """
+    Composites a minimalist 1080x1350 slide in clean editorial style:
+      - No watermarks, borders, tags, or printed slide numbers.
+      - Bold geometric sans-serif (#FFFFFF) in the upper-middle (~28-44% Y)
+        above the lower-half game artwork.
+      - Slide 1 (cover) & single cards: center-aligned.
+      - Carousel slides 2..N: left-aligned.
+    """
     if post_type == "single":
         mode = "quote"
     elif slide_index == 1:
@@ -236,131 +240,35 @@ def render_slide_image(
     ui_layer = Image.new("RGBA", (TARGET_WIDTH, TARGET_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ui_layer)
 
-    serif_headline = _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=76)
-    serif_numeral = _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=88)
-    sans_cover = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=82, weight=800)
-    sans_slide_h = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=60, weight=700)
-    sans_body = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=32, weight=400)
-    mono_ui = _load_font(settings.fonts_dir, "JetBrainsMono.ttf", size=19, weight=500)
+    margin_x = 114
+    max_text_w = TARGET_WIDTH - (margin_x * 2)
+    text_len = len(slide.headline.strip())
+    font_size = 56 if text_len > 70 else (62 if text_len > 45 else 66)
+    headline_font = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=font_size, weight=700)
 
-    if mode == "quote":
-        # Subtle editorial inner hairline frame
-        draw.rectangle(
-            (42, 42, TARGET_WIDTH - 42, TARGET_HEIGHT - 42),
-            outline=(247, 245, 240, 26),
-            width=1,
-        )
-        top_end_y = _draw_minimal_top_bar(
-            draw, slide.accent_tag, slide_index, total_slides, mono_ui, centered_tag=True
-        )
-        handle_bbox = draw.textbbox((0, 0), settings.brand_handle, font=mono_ui)
-        hw = handle_bbox[2] - handle_bbox[0]
-        draw.text(
-            ((TARGET_WIDTH - hw) // 2, TARGET_HEIGHT - SAFE_BOTTOM + 8),
-            settings.brand_handle,
-            font=mono_ui,
-            fill=(247, 245, 240, 130),
-        )
+    clean_headline = slide.headline.strip().replace("*", "")
+    lines = wrap_text(draw, clean_headline, headline_font, max_text_w)
+    line_ratio = 1.16
+    block_h = _measure_multiline_height(draw, lines, headline_font, line_ratio)
 
-        quote_font = (
-            _load_font(settings.fonts_dir, "InstrumentSerif-Regular.ttf", size=68)
-            if len(slide.headline) > 75
-            else serif_headline
-        )
-        headline_lines = wrap_text(draw, slide.headline, quote_font, CONTENT_WIDTH - 60)
-        h_height = _measure_multiline_height(draw, headline_lines, quote_font, 1.15)
-        body_text = slide.body.strip()
-        body_lines = wrap_text(draw, body_text, sans_body, CONTENT_WIDTH - 100) if body_text else []
-        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.4) if body_lines else 0
+    # Sit cleanly in the upper-middle zone (~27% - 43% of 1350px) above game subject
+    top_y = max(280, min(420, int(TARGET_HEIGHT * 0.34) - block_h // 2))
+    sample_bbox = draw.textbbox((0, 0), "Ag", font=headline_font)
+    step = int(round(max(12, sample_bbox[3] - sample_bbox[1]) * line_ratio))
 
-        total_block = h_height + (34 + b_height if b_height else 0)
-        avail_center = top_end_y + ((TARGET_HEIGHT - SAFE_BOTTOM - 24 - top_end_y) - total_block) // 2
-
-        sample_bbox = draw.textbbox((0, 0), "Ag", font=quote_font)
-        step_h = int(round(max(12, sample_bbox[3] - sample_bbox[1]) * 1.15))
-        cy = avail_center
-        for line in headline_lines:
-            lb = draw.textbbox((0, 0), line, font=quote_font)
+    centered = mode in {"quote", "cover"}
+    cy = top_y
+    for line in lines:
+        if centered:
+            lb = draw.textbbox((0, 0), line, font=headline_font)
             lw = lb[2] - lb[0]
             lx = (TARGET_WIDTH - lw) // 2
-            draw.text((lx, cy + 3), line, font=quote_font, fill=(0, 0, 0, 125))
-            draw.text((lx, cy), line, font=quote_font, fill=COLOR_TEXT_PRIMARY)
-            cy += step_h
-
-        if body_lines:
-            sample_b = draw.textbbox((0, 0), "Ag", font=sans_body)
-            step_b = int(round(max(12, sample_b[3] - sample_b[1]) * 1.4))
-            by = cy + 30
-            for line in body_lines:
-                lb = draw.textbbox((0, 0), line, font=sans_body)
-                lw = lb[2] - lb[0]
-                lx = (TARGET_WIDTH - lw) // 2
-                draw.text((lx, by), line, font=sans_body, fill=(247, 245, 240, 185))
-                by += step_b
-
-    elif mode == "cover":
-        top_end_y = _draw_minimal_top_bar(draw, slide.accent_tag, slide_index, total_slides, mono_ui)
-        footer_top_y = _draw_bottom_bar(draw, settings.brand_handle, "SWIPE ->", mono_ui)
-        headline_lines = wrap_text(draw, slide.headline.replace("*", ""), sans_cover, CONTENT_WIDTH)
-        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 40) if slide.body.strip() else []
-        h_height = _measure_multiline_height(draw, headline_lines, sans_cover, 1.12)
-        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.38) if body_lines else 0
-
-        available_mid = (footer_top_y - b_height - 56) - (top_end_y + 40)
-        cover_y = top_end_y + 40 + max(0, (available_mid - h_height) // 2)
-        _draw_multiline(
-            draw,
-            (SAFE_X, cover_y),
-            headline_lines,
-            sans_cover,
-            COLOR_TEXT_PRIMARY,
-            line_height_ratio=1.12,
-            shadow=True,
-        )
-        if body_lines:
-            _draw_multiline(
-                draw,
-                (SAFE_X, footer_top_y - 36 - b_height),
-                body_lines,
-                sans_body,
-                COLOR_TEXT_SECONDARY,
-                line_height_ratio=1.38,
-                shadow=True,
-            )
-
-    else:
-        top_end_y = _draw_minimal_top_bar(draw, slide.accent_tag, slide_index, total_slides, mono_ui)
-        cta_label = "SAVE FOR LATER" if slide_index == total_slides else "NEXT ->"
-        footer_top_y = _draw_bottom_bar(draw, settings.brand_handle, cta_label, mono_ui)
-        headline_lines = wrap_text(draw, slide.headline, sans_slide_h, CONTENT_WIDTH)
-        body_lines = wrap_text(draw, slide.body, sans_body, CONTENT_WIDTH - 30) if slide.body.strip() else []
-        h_height = _measure_multiline_height(draw, headline_lines, sans_slide_h, 1.16)
-        b_height = _measure_multiline_height(draw, body_lines, sans_body, 1.44) if body_lines else 0
-        block_h = 100 + h_height + (54 + b_height if b_height else 0)
-        available = footer_top_y - top_end_y
-        start_y = top_end_y + max(36, (available - block_h) // 2)
-
-        draw.text((SAFE_X, start_y), f"{slide_index:02d}", font=serif_numeral, fill=COLOR_ACCENT)
-        next_y = _draw_multiline(
-            draw,
-            (SAFE_X, start_y + 96),
-            headline_lines,
-            sans_slide_h,
-            COLOR_TEXT_PRIMARY,
-            line_height_ratio=1.16,
-            shadow=True,
-        )
-        if body_lines:
-            rule_y = next_y + 22
-            draw.rounded_rectangle((SAFE_X, rule_y, SAFE_X + 72, rule_y + 3), radius=2, fill=COLOR_ACCENT)
-            _draw_multiline(
-                draw,
-                (SAFE_X, rule_y + 28),
-                body_lines,
-                sans_body,
-                COLOR_TEXT_SECONDARY,
-                line_height_ratio=1.44,
-            )
+        else:
+            lx = margin_x
+        # Soft atmospheric drop shadow for crisp separation
+        draw.text((lx, cy + 4), line, font=headline_font, fill=(0, 0, 0, 150))
+        draw.text((lx, cy), line, font=headline_font, fill=(255, 255, 255, 255))
+        cy += step
 
     return Image.alpha_composite(canvas, ui_layer).convert("RGB")
 

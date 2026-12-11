@@ -20,9 +20,9 @@ logger = logging.getLogger(__name__)
 class FormatRatio(BaseModel):
     """Recommended content format split between single-image and carousel posts."""
 
-    single: float = Field(default=0.4, ge=0.0)
-    carousel: float = Field(default=0.6, ge=0.0)
-    rationale: str = Field(default="Carousels typically drive stronger saves and shares.")
+    single: float = Field(default=0.20, ge=0.0)
+    carousel: float = Field(default=0.80, ge=0.0)
+    rationale: str = Field(default="5-6 slide carousels drive stronger saves, story shares, and reach.")
 
     @model_validator(mode="after")
     def _normalize_split(self) -> "FormatRatio":
@@ -220,9 +220,9 @@ def build_default_brief(niche_name: str) -> PerformanceBrief:
             "Vague captions without a clear save or share prompt",
         ],
         recommended_format_ratio=FormatRatio(
-            single=0.35,
-            carousel=0.65,
-            rationale="Prioritize educational carousels for saves while mixing sharp single-card statements.",
+            single=0.20,
+            carousel=0.80,
+            rationale="Prioritize 5-6 slide gaming carousels for story shares and saves.",
         ),
     )
 

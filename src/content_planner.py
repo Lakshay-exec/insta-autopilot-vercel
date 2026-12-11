@@ -195,13 +195,13 @@ def plan_post(
 
     target_type = preferred_post_type or choose_post_type(brief)
     slide_guidance = (
-        "Generate exactly 1 ultra-clean, story-worthy gaming quote, 2 AM thought, or relatable dry-humor meme.\n"
-        "- headline: 6 to 18 words MAX. Must hit instantly so people want to share it to their Instagram Story or send to their gaming duo.\n"
-        "- body: leave empty '' OR a single razor-sharp punchline under 10 words."
+        "Generate exactly 1 punchy, story-worthy gaming quote, 2 AM thought, or relatable ranked/duo truth.\n"
+        "- headline: 7 to 14 words MAX, sentence case, hits instantly like a viral quote.\n"
+        "- body: MUST be empty string ''."
         if target_type == "single"
-        else "Generate 4 crisp, fast-paced carousel slides.\n"
-        "- Slide 1 (cover): punchy 4-8 word hook + 1-line subtext.\n"
-        "- Slides 2..4: short relatable gaming truths/quotes/memes (headline <= 10 words, body <= 18 words). Zero long paragraphs."
+        else "Generate 5 to 6 cohesive carousel slides (viral quote/relatable gaming series style).\n"
+        "- Each slide's headline MUST be 7 to 14 words MAX in natural sentence case (a single 2-3 line punchy thought/quote/relatable gaming truth).\n"
+        "- Each slide's body MUST be empty string '' so the typography stays ultra-clean and uncluttered."
     )
     trend_payload = [
         {"title": t.title, "summary": t.summary, "source": t.source, "url": t.url}
@@ -219,7 +219,7 @@ def plan_post(
         "- Tone & Style: Minimalist, aesthetic, witty, relatable. Write like real gamer thoughts people repost to Instagram Stories, save, or send to their duo. Never sound like an article, blog summary, or AI.\n"
         f"- {slide_guidance}\n"
         "- accent_tag: 1-2 short uppercase words (e.g. '2 AM', 'VALORANT', 'RANKED', 'PC LIFE', 'DUO').\n"
-        "- visual_prompt: dark, moody, minimalist gaming setup, neon tactical aesthetic, or atmospheric PC/console scene with NO text in image.\n"
+        "- visual_prompt: name a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night', 'Elden Ring tarnished bonfire', 'Cyberpunk 2077 Night City rain', 'Ghost of Tsushima samurai', 'Red Dead Redemption 2 sunset', 'Counter Strike 2') with NO text in image.\n"
         "- caption: 1-2 short casual lowercase lines that make people tag their duo or share to their story.\n"
         "- Include 5-7 relevant lowercase hashtags starting with #."
     )

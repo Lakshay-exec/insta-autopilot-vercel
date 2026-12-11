@@ -130,15 +130,25 @@ def _fetch_wallhaven_gaming(
     dest_path: Path,
     exclude_ids: set[str],
 ) -> SourcedImage | None:
-    """Fetches clean SFW high-res PC/console gaming wallpapers from Wallhaven public API."""
-    short_query = " ".join(query.split()[:3]) or "gaming setup"
-    queries = [short_query, "valorant", "gaming setup", "pc gaming", "esports"]
-    for q in queries:
+    """Fetches clean SFW high-res PC/console game artwork & screenshots from Wallhaven."""
+    short_query = " ".join(query.split()[:3]) or "valorant"
+    game_queries = [
+        short_query,
+        "valorant",
+        "elden ring",
+        "cyberpunk 2077",
+        "ghost of tsushima",
+        "red dead redemption 2",
+        "god of war",
+        "counter strike",
+        "sekiro",
+    ]
+    for q in game_queries:
         try:
             resp = requests.get(
                 "https://wallhaven.cc/api/v1/search",
                 headers={"User-Agent": "insta-autopilot-vercel/1.0"},
-                params={"q": q, "categories": "110", "purity": "100", "sorting": "toplist"},
+                params={"q": q, "categories": "110", "purity": "100", "sorting": "favorites"},
                 timeout=10,
             )
             if not resp.ok:
