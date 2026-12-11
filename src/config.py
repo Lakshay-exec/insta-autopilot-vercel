@@ -32,7 +32,7 @@ class Settings(BaseModel):
 
     # Gemini AI
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_imagen_model: str = "imagen-3.0-generate-002"
 
     # Meta / Instagram Graph API v22.0
@@ -176,7 +176,7 @@ def load_settings(
         cron_secret=os.environ.get("CRON_SECRET", "").strip(),
         webhook_verify_token=os.environ.get("WEBHOOK_VERIFY_TOKEN", "").strip(),
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
         gemini_imagen_model=os.environ.get("GEMINI_IMAGEN_MODEL", "imagen-3.0-generate-002").strip()
         or "imagen-3.0-generate-002",
         ig_access_token=os.environ.get("IG_ACCESS_TOKEN", "").strip(),
