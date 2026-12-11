@@ -143,7 +143,7 @@ def execute_autopost(
         work_dir=work_dir / "raw",
         used_ids=used_image_ids,
         sample_image=sample_image,
-        allow_offline_fallback=dry_run,
+        allow_offline_fallback=True,
     )
     if any(item.is_ai_generated for item in sourced):
         package.is_ai_generated = True

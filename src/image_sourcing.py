@@ -131,27 +131,57 @@ def _fetch_wallhaven_gaming(
     exclude_ids: set[str],
 ) -> SourcedImage | None:
     """Fetches clean SFW high-res PC/console gaming wallpapers from Wallhaven public API."""
-    short_query = " ".join(query.split()[:4]) or "gaming setup"
-    resp = requests.get(
-        "https://wallhaven.cc/api/v1/search",
-        headers={"User-Agent": "insta-autopilot-vercel/1.0"},
-        params={"q": short_query, "categories": "110", "purity": "100", "sorting": "relevance"},
-        timeout=12,
-    )
-    if not resp.ok:
-        return None
-    for item in resp.json().get("data", []):
-        wid = f"wallhaven:{item.get('id')}"
-        if wid in exclude_ids:
-            continue
-        img_url = item.get("path")
-        if not img_url:
-            continue
+    short_query = " ".join(query.split()[:3]) or "gaming setup"
+    queries = [short_query, "valorant", "gaming setup", "pc gaming", "esports"]
+    for q in queries:
         try:
-            _download_image(img_url, dest_path)
-            return SourcedImage(path=dest_path, provider="wallhaven", source_id=wid, is_ai_generated=False)
+            resp = requests.get(
+                "https://wallhaven.cc/api/v1/search",
+                headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+                params={"q": q, "categories": "110", "purity": "100", "sorting": "toplist"},
+                timeout=10,
+            )
+            if not resp.ok:
+                continue
+            for item in resp.json().get("data", []):
+                wid = f"wallhaven:{item.get('id')}"
+                if wid in exclude_ids:
+                    continue
+                img_url = item.get("path")
+                if not img_url:
+                    continue
+                _download_image(img_url, dest_path)
+                return SourcedImage(path=dest_path, provider="wallhaven", source_id=wid, is_ai_generated=False)
         except Exception:
             continue
+    return None
+
+
+def _fetch_freetogame_pc(
+    dest_path: Path,
+    exclude_ids: set[str],
+) -> SourcedImage | None:
+    """Fetches real PC game artwork from the public FreeToGame API (no key required)."""
+    try:
+        resp = requests.get(
+            "https://www.freetogame.com/api/games",
+            headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+            params={"platform": "pc", "category": "shooter"},
+            timeout=10,
+        )
+        if not resp.ok:
+            return None
+        for game in resp.json():
+            gid = f"freetogame:{game.get('id')}"
+            if gid in exclude_ids:
+                continue
+            thumb = game.get("thumbnail")
+            if not thumb:
+                continue
+            _download_image(thumb, dest_path)
+            return SourcedImage(path=dest_path, provider="freetogame", source_id=gid, is_ai_generated=False)
+    except Exception:
+        return None
     return None
 
 
@@ -262,7 +292,7 @@ def _fetch_reddit_gaming_visual(
 def _provider_order(preferred: str) -> list[str]:
     if preferred in {"pexels", "unsplash", "gemini"}:
         return [preferred]
-    return ["pexels", "unsplash", "wallhaven", "openverse", "gemini"]
+    return ["pexels", "unsplash", "wallhaven", "openverse", "freetogame", "gemini"]
 
 
 def source_visuals_for_slides(
@@ -305,6 +335,8 @@ def source_visuals_for_slides(
                     sourced = _fetch_wallhaven_gaming(prompt, dest_path, exclude)
                 elif provider == "openverse":
                     sourced = _fetch_openverse_internet(prompt, dest_path, exclude)
+                elif provider == "freetogame":
+                    sourced = _fetch_freetogame_pc(dest_path, exclude)
                 elif provider == "gemini" and settings.gemini_api_key:
                     sourced = _generate_gemini_imagen(
                         prompt, settings.gemini_api_key, settings.gemini_imagen_model, dest_path
