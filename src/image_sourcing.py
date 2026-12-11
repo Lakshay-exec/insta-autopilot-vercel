@@ -154,10 +154,80 @@ def create_procedural_studio_backdrop(dest_path: Path, seed: int = 42) -> Source
     )
 
 
+def _fetch_openverse_internet(
+    query: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+) -> SourcedImage | None:
+    """Fetches clean, high-resolution images from the public Openverse internet index (no key needed)."""
+    resp = requests.get(
+        "https://api.openverse.org/v1/images/",
+        headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+        params={"q": query, "page_size": 10},
+        timeout=15,
+    )
+    if not resp.ok:
+        return None
+    for item in resp.json().get("results", []):
+        oid = f"openverse:{item.get('id')}"
+        if oid in exclude_ids:
+            continue
+        width = int(item.get("width") or 0)
+        height = int(item.get("height") or 0)
+        img_url = item.get("url")
+        if not img_url or (width and width < 700) or (height and height < 700):
+            continue
+        try:
+            img_resp = requests.get(img_url, timeout=20, headers={"User-Agent": "insta-autopilot-vercel/1.0"})
+            if not img_resp.ok or "image/" not in (img_resp.headers.get("content-type") or "").lower():
+                continue
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(img_resp.content)
+            return SourcedImage(path=dest_path, provider="openverse", source_id=oid, is_ai_generated=False)
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_reddit_gaming_visual(
+    query: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+) -> SourcedImage | None:
+    """Fetches high-res PC/console gaming screenshots & setups from public Reddit JSON."""
+    subreddits = ("VirtualPhotographers", "gamingwallpapers", "battlestations", "VALORANT")
+    headers = {"User-Agent": "insta-autopilot-vercel/1.0"}
+    for sub in subreddits:
+        try:
+            resp = requests.get(
+                f"https://www.reddit.com/r/{sub}/search.json",
+                headers=headers,
+                params={"q": query, "restrict_sr": "on", "sort": "top", "t": "month", "limit": 8},
+                timeout=12,
+            )
+            if not resp.ok:
+                continue
+            for child in resp.json().get("data", {}).get("children", []):
+                post = child.get("data", {})
+                if post.get("over_18") or post.get("is_video"):
+                    continue
+                pid = f"reddit:{post.get('id')}"
+                if pid in exclude_ids:
+                    continue
+                img_url = str(post.get("url_overridden_by_dest") or post.get("url") or "")
+                if not any(img_url.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png")):
+                    continue
+                _download_image(img_url, dest_path)
+                return SourcedImage(path=dest_path, provider=f"reddit:r/{sub}", source_id=pid, is_ai_generated=False)
+        except Exception:
+            continue
+    return None
+
+
 def _provider_order(preferred: str) -> list[str]:
     if preferred in {"pexels", "unsplash", "gemini"}:
         return [preferred]
-    return ["pexels", "unsplash", "gemini"]
+    return ["pexels", "unsplash", "reddit_gaming", "openverse", "gemini"]
 
 
 def source_visuals_for_slides(
@@ -196,6 +266,10 @@ def source_visuals_for_slides(
                     sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
                 elif provider == "unsplash" and settings.unsplash_access_key:
                     sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)
+                elif provider == "reddit_gaming":
+                    sourced = _fetch_reddit_gaming_visual(prompt, dest_path, exclude)
+                elif provider == "openverse":
+                    sourced = _fetch_openverse_internet(prompt, dest_path, exclude)
                 elif provider == "gemini" and settings.gemini_api_key:
                     sourced = _generate_gemini_imagen(
                         prompt, settings.gemini_api_key, settings.gemini_imagen_model, dest_path

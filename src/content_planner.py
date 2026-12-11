@@ -205,15 +205,18 @@ def plan_post(
     brief_json = brief.model_dump_json(indent=2) if brief else "{}"
 
     prompt = (
-        f"You are creating an Instagram feed post (static or carousel ONLY—never a Reel) "
+        f"You are creating an Instagram feed post (static photo or carousel ONLY—never a Reel) "
         f"for the niche: {settings.niche_name}.\n"
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
-        f"- Pick the strongest unused topic and set post_type='{target_type}'.\n"
+        f"- Pick the strongest unused PC or console gaming topic (no mobile games) and set post_type='{target_type}'.\n"
+        "- Tone & Style: Blend sharp gaming quotes, clutch mentality, or dry-humor relatable gaming memes "
+        "in a clean, premium editorial layout (no cringe all-caps spam or generic corporate phrasing).\n"
         f"- {slide_guidance}\n"
-        "- Each slide MUST have: headline, body, accent_tag (1-2 uppercase words), visual_prompt (atmospheric photo description, NO text in image).\n"
-        "- Caption must open with a strong hook and end with a save/share CTA.\n"
+        "- Each slide MUST have: headline, body, accent_tag (1-2 uppercase words like VALORANT, RANKED, PC MASTER, CLUTCH), "
+        "visual_prompt (clean gaming setup, tactical shooter aesthetic, neon-lit PC rig, or game-world atmosphere—NO text in image).\n"
+        "- Caption must open with a relatable hook and end with a save/share or tag-your-duo CTA.\n"
         "- Include 5-8 lowercase hashtags starting with #."
     )
 

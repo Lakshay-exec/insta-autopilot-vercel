@@ -61,11 +61,11 @@ class Settings(BaseModel):
     unsplash_access_key: str = ""
 
     # Niche & Creative Strategy
-    niche_name: str = "Minimalist Productivity, Deep Work & Digital Craft"
-    brand_handle: str = "@insta.autopilot"
+    niche_name: str = "PC & Console Gaming, Valorant, Quotes & Premium Gaming Memes"
+    brand_handle: str = "@acebymistake"
     brand_persona: str = (
-        "Sharp, minimalist editorial curator sharing actionable insights on focus, "
-        "systems, and visual craft. Direct, calm, never sounds like corporate fluff."
+        "Witty, sharp PC & console gamer (Valorant, CS2, Elden Ring, GTA) sharing relatable "
+        "gaming quotes, clutch mindsets, and dry-humor gaming memes in a clean editorial style."
     )
     rss_feeds: list[str] = Field(default_factory=list)
     subreddits: list[str] = Field(default_factory=list)
@@ -151,12 +151,12 @@ def load_settings(
     temp_base = Path(os.environ.get("TEMP_DIR") or tempfile.gettempdir()) / "insta_autopilot"
 
     default_seeds = [
-        "Deep work rituals for creative builders",
-        "Why visual hierarchy beats decoration",
-        "Designing frictionless daily systems",
-        "The hidden cost of context switching",
+        "Solo queue rank-up mindset in Valorant",
+        "Things only PC gamers understand at 2 AM",
+        "When your duo locks Reyna and bottom frags",
+        "Why aim training beats blaming your teammates",
     ]
-    default_subreddits = ["productivity", "minimalism", "design"]
+    default_subreddits = ["VALORANT", "pcgaming", "gaming", "cs2"]
 
     provider_raw = os.environ.get("IMAGE_PROVIDER", "auto").strip().lower()
     if provider_raw not in {"auto", "pexels", "unsplash", "gemini"}:
@@ -199,13 +199,13 @@ def load_settings(
         pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
         unsplash_access_key=os.environ.get("UNSPLASH_ACCESS_KEY", "").strip(),
         niche_name=os.environ.get(
-            "NICHE_NAME", "Minimalist Productivity, Deep Work & Digital Craft"
+            "NICHE_NAME", "PC & Console Gaming, Valorant, Quotes & Premium Gaming Memes"
         ).strip(),
         brand_handle=os.environ.get("BRAND_HANDLE", default_handle).strip(),
         brand_persona=os.environ.get(
             "BRAND_PERSONA",
-            "Sharp, minimalist editorial curator sharing actionable insights on focus, "
-            "systems, and visual craft. Direct, calm, never sounds like corporate fluff.",
+            "Witty, sharp PC & console gamer (Valorant, CS2, Elden Ring, GTA) sharing relatable "
+            "gaming quotes, clutch mindsets, and dry-humor gaming memes in a clean editorial style.",
         ).strip(),
         rss_feeds=_split_csv(os.environ.get("RSS_FEEDS")),
         subreddits=_split_csv(os.environ.get("SUBREDDITS")) or default_subreddits,
