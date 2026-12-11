@@ -62,11 +62,11 @@ class Settings(BaseModel):
     unsplash_access_key: str = ""
 
     # Niche & Creative Strategy
-    niche_name: str = "PC & Console Gaming, Valorant, Quotes & Premium Gaming Memes"
+    niche_name: str = "Story-Worthy Life Quotes, Mindset & Relatable Thoughts with Cinematic Gaming Aesthetics"
     brand_handle: str = "@acebymistake"
     brand_persona: str = (
-        "Witty, sharp PC & console gamer (Valorant, CS2, Elden Ring, GTA) sharing relatable "
-        "gaming quotes, clutch mindsets, and dry-humor gaming memes in a clean editorial style."
+        "Authentic, sharp voice writing short real-life quotes, self-belief thoughts, "
+        "and relatable truths people repost to Instagram Stories—paired with cinematic PC/console game art."
     )
     rss_feeds: list[str] = Field(default_factory=list)
     subreddits: list[str] = Field(default_factory=list)
@@ -153,14 +153,14 @@ def load_settings(
     temp_base = Path(os.environ.get("TEMP_DIR") or tempfile.gettempdir()) / "insta_autopilot"
 
     default_seeds = [
-        "Valorant 2 AM duo queue mindset and dry-humor ranked memes",
-        "Elden Ring and Sekiro quotes about refusing to quit after 50 tries",
-        "Red Dead Redemption 2 and Ghost of Tsushima late-night peace",
-        "Things only PC gamers understand at 3 AM with one last match",
-        "Counter-Strike 2 and tactical shooter clutch mentality",
-        "Cyberpunk 2077 Night City thoughts on ambition and survival",
-        "When your duo locks Reyna and goes 4-17 in overtime",
-        "Console and PC games that taught us patience better than life",
+        "Quiet confidence when nobody sees your progress yet",
+        "Outgrowing people who only knew the old version of you",
+        "Late night thoughts about becoming who you promised yourself",
+        "Acting like your dream life is already yours",
+        "Peace hits different when you stop explaining yourself",
+        "Relatable truths about loyalty, patience, and starting over",
+        "Delusional self-belief until reality catches up",
+        "Dry-humor thoughts about overthinking everything",
     ]
     default_subreddits = ["VALORANT", "pcgaming", "gaming", "cs2"]
 
@@ -206,13 +206,14 @@ def load_settings(
         pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
         unsplash_access_key=os.environ.get("UNSPLASH_ACCESS_KEY", "").strip(),
         niche_name=os.environ.get(
-            "NICHE_NAME", "PC & Console Gaming, Valorant, Quotes & Premium Gaming Memes"
+            "NICHE_NAME",
+            "Story-Worthy Life Quotes, Mindset & Relatable Thoughts with Cinematic Gaming Aesthetics",
         ).strip(),
         brand_handle=os.environ.get("BRAND_HANDLE", default_handle).strip(),
         brand_persona=os.environ.get(
             "BRAND_PERSONA",
-            "Witty, sharp PC & console gamer (Valorant, CS2, Elden Ring, GTA) sharing relatable "
-            "gaming quotes, clutch mindsets, and dry-humor gaming memes in a clean editorial style.",
+            "Authentic, sharp voice writing short real-life quotes, self-belief thoughts, "
+            "and relatable truths people repost to Instagram Stories—paired with cinematic PC/console game art.",
         ).strip(),
         rss_feeds=_split_csv(os.environ.get("RSS_FEEDS")),
         subreddits=_split_csv(os.environ.get("SUBREDDITS")) or default_subreddits,
