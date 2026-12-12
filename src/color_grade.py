@@ -77,41 +77,94 @@ def find_lut_file(luts_dir: Path, preferred_name: str = "") -> Path | None:
     return cubes[0] if cubes else None
 
 
+def _luma(arr: np.ndarray) -> np.ndarray:
+    return 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
+
+
+def _apply_selective_vibrance(arr: np.ndarray, vibrance: float) -> np.ndarray:
+    """Adjusts saturation selectively so muted tones enrich without clipping neons/skin."""
+    lum = _luma(arr)
+    max_c = arr.max(axis=2, keepdims=True)
+    min_c = arr.min(axis=2, keepdims=True)
+    chroma = max_c - min_c
+    # Pixels with lower chroma get full vibrance delta; already-vivid pixels stay protected
+    delta = (vibrance - 1.0) * (1.0 - np.clip(chroma * 1.15, 0.0, 0.85))
+    scale = np.clip(1.0 + delta, 0.45, 1.35)
+    return np.clip(lum + scale * (arr - lum), 0.0, 1.0)
+
+
+def _apply_3way_color_wheels(
+    arr: np.ndarray,
+    shadow_rgb: tuple[float, float, float],
+    midtone_rgb: tuple[float, float, float],
+    highlight_rgb: tuple[float, float, float],
+) -> np.ndarray:
+    """Applies smooth luminance-weighted Shadows / Midtones / Highlights RGB wheels."""
+    lum = _luma(arr)
+    w_shadow = np.clip(1.0 - lum * 1.8, 0.0, 1.0) ** 1.4
+    w_highlight = np.clip((lum - 0.35) / 0.65, 0.0, 1.0) ** 1.4
+    w_mid = np.clip(4.0 * lum * (1.0 - lum), 0.0, 1.0)
+    shifted = (
+        arr
+        + w_shadow * np.array(shadow_rgb, dtype=np.float32)
+        + w_mid * np.array(midtone_rgb, dtype=np.float32)
+        + w_highlight * np.array(highlight_rgb, dtype=np.float32)
+    )
+    return np.clip(shifted, 0.0, 1.0)
+
+
+def _apply_filmic_rolloff(
+    arr: np.ndarray,
+    black_floor: float = 0.014,
+    contrast_mix: float = 0.34,
+    highlight_shoulder: float = 0.96,
+) -> np.ndarray:
+    """Applies matte black lift, S-curve midtone contrast, and soft highlight shoulder compression."""
+    smooth = arr * arr * (3.0 - 2.0 * arr)
+    curved = (1.0 - contrast_mix) * arr + contrast_mix * smooth
+    # Soft highlight rolloff above 0.78 to preserve sky/neon detail
+    over = np.maximum(curved - 0.78, 0.0)
+    rolled = np.where(curved > 0.78, 0.78 + over * 0.74, curved)
+    return np.clip(black_floor + (highlight_shoulder - black_floor) * rolled, 0.0, 1.0)
+
+
+def _apply_halation_bloom(img: Image.Image, strength: float = 0.10) -> Image.Image:
+    """Adds subtle cinematic highlight halation / bloom for neon and sunlit rims."""
+    if strength <= 0.0:
+        return img
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+    lum = _luma(arr)
+    bright_mask = np.clip((lum - 0.64) / 0.36, 0.0, 1.0)
+    bright_rgb = Image.fromarray((arr * bright_mask * 255.0).round().astype(np.uint8), mode="RGB")
+    glow = np.asarray(bright_rgb.filter(ImageFilter.GaussianBlur(radius=14)), dtype=np.float32) / 255.0
+    blended = 1.0 - (1.0 - arr) * (1.0 - np.clip(glow * strength * 1.4, 0.0, 0.45))
+    return Image.fromarray((np.clip(blended, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB")
+
+
 def apply_procedural_filmic_grade(
     img: Image.Image,
     desaturation_factor: float = 0.88,
     split_tone_strength: float = 1.0,
 ) -> Image.Image:
     """
-    Applies calibrated desaturation (0.88), filmic S-curve contrast, and
-    cool-teal shadow / warm-highlight split toning.
+    Applies detailed multi-stage studio color manipulation:
+      selective vibrance -> filmic S-curve + highlight rolloff ->
+      3-way color wheels (cool teal shadows, balanced mids, warm amber highlights) ->
+      halation bloom & micro-clarity.
     """
     arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-
-    lum = (
-        0.2126 * arr[:, :, 0:1]
-        + 0.7152 * arr[:, :, 1:2]
-        + 0.0722 * arr[:, :, 2:3]
+    arr = _apply_selective_vibrance(arr, float(desaturation_factor))
+    arr = _apply_filmic_rolloff(arr, black_floor=0.014, contrast_mix=0.34, highlight_shoulder=0.97)
+    s = float(split_tone_strength)
+    arr = _apply_3way_color_wheels(
+        arr,
+        shadow_rgb=(-0.026 * s, 0.010 * s, 0.032 * s),
+        midtone_rgb=(0.008 * s, 0.003 * s, -0.005 * s),
+        highlight_rgb=(0.028 * s, 0.012 * s, -0.024 * s),
     )
-    desat = np.clip(lum + float(desaturation_factor) * (arr - lum), 0.0, 1.0)
-
-    smoothstep = desat * desat * (3.0 - 2.0 * desat)
-    scurve = 0.012 + 0.976 * (0.70 * desat + 0.30 * smoothstep)
-
-    lum_after = (
-        0.2126 * scurve[:, :, 0:1]
-        + 0.7152 * scurve[:, :, 1:2]
-        + 0.0722 * scurve[:, :, 2:3]
-    )
-    shadow_weight = (1.0 - lum_after) ** 1.6
-    highlight_weight = lum_after ** 1.6
-
-    cool_teal = np.array([-0.024, 0.010, 0.028], dtype=np.float32) * float(split_tone_strength)
-    warm_gold = np.array([0.026, 0.010, -0.022], dtype=np.float32) * float(split_tone_strength)
-
-    graded = scurve + shadow_weight * cool_teal + highlight_weight * warm_gold
-    graded_u8 = (np.clip(graded, 0.0, 1.0) * 255.0).round().astype(np.uint8)
-    return Image.fromarray(graded_u8, mode="RGB")
+    out = Image.fromarray((arr * 255.0).round().astype(np.uint8), mode="RGB")
+    out = _apply_halation_bloom(out, strength=0.09)
+    return out.filter(ImageFilter.UnsharpMask(radius=2.0, percent=30, threshold=4))
 
 
 def apply_vignette_and_grain(
@@ -154,36 +207,52 @@ def apply_color_grade_preset(
     desaturation_factor: float = 1.06,
 ) -> Image.Image:
     """
-    Applies a director-grade color preset:
-      - vivid_cinema: rich contrast + cool-teal shadow / warm-gold highlight split
-      - cinematic_warm: golden-amber warmth + deep contrast shadows
-      - matte_storybook: muted saturation (0.76) + lifted matte blacks
-      - monochrome_noir: high-contrast achromatic grayscale
+    Applies a detailed multi-stage procedural color-manipulation preset (no LUTs):
+      - vivid_cinema: selective vibrance, 3-way teal/gold wheels, highlight rolloff, halation bloom
+      - cinematic_warm: golden-amber midtones + deep warm shadows + soft highlight bloom
+      - matte_storybook: muted painterly chroma + lifted matte blacks + warm sepia shadows
+      - monochrome_noir: red-weighted silver-gelatin B&W contrast curve + subtle selenium tone
     """
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+
     if preset == "monochrome_noir":
-        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        lum = 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
-        smooth = lum * lum * (3.0 - 2.0 * lum)
-        mono = np.clip(0.55 * lum + 0.45 * smooth, 0.0, 1.0)
-        out = np.repeat(mono, 3, axis=-1)
+        # Red-weighted silver-gelatin luminance for dramatic skies & crisp faces
+        silver = 0.30 * arr[:, :, 0:1] + 0.59 * arr[:, :, 1:2] + 0.11 * arr[:, :, 2:3]
+        silver = _apply_filmic_rolloff(silver, black_floor=0.018, contrast_mix=0.45, highlight_shoulder=0.96)
+        out = np.repeat(silver, 3, axis=-1)
+        # Subtle cool selenium shadow / warm paper highlight tint
+        out = _apply_3way_color_wheels(
+            out,
+            shadow_rgb=(-0.008, -0.003, 0.010),
+            midtone_rgb=(0.0, 0.0, 0.0),
+            highlight_rgb=(0.010, 0.006, -0.006),
+        )
         return Image.fromarray((out * 255.0).round().astype(np.uint8), mode="RGB")
 
     if preset == "matte_storybook":
-        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        lum = 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
-        muted = np.clip(lum + 0.76 * (arr - lum), 0.0, 1.0)
-        lifted = 0.045 + 0.91 * muted
-        return Image.fromarray((lifted * 255.0).round().astype(np.uint8), mode="RGB")
+        arr = _apply_selective_vibrance(arr, 0.78)
+        arr = _apply_filmic_rolloff(arr, black_floor=0.045, contrast_mix=0.22, highlight_shoulder=0.93)
+        arr = _apply_3way_color_wheels(
+            arr,
+            shadow_rgb=(0.014, 0.006, -0.006),
+            midtone_rgb=(0.010, 0.004, -0.008),
+            highlight_rgb=(0.018, 0.010, -0.014),
+        )
+        out_img = Image.fromarray((arr * 255.0).round().astype(np.uint8), mode="RGB")
+        return _apply_halation_bloom(out_img, strength=0.07)
 
     if preset == "cinematic_warm":
-        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        lum = 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
-        rich = np.clip(lum + 1.04 * (arr - lum), 0.0, 1.0)
-        smooth = rich * rich * (3.0 - 2.0 * rich)
-        scurve = 0.65 * rich + 0.35 * smooth
-        warm_shift = np.array([0.032, 0.012, -0.026], dtype=np.float32)
-        graded = np.clip(scurve + (0.35 + 0.65 * lum) * warm_shift, 0.0, 1.0)
-        return Image.fromarray((graded * 255.0).round().astype(np.uint8), mode="RGB")
+        arr = _apply_selective_vibrance(arr, 1.08)
+        arr = _apply_filmic_rolloff(arr, black_floor=0.016, contrast_mix=0.38, highlight_shoulder=0.96)
+        arr = _apply_3way_color_wheels(
+            arr,
+            shadow_rgb=(-0.012, 0.002, 0.016),
+            midtone_rgb=(0.022, 0.008, -0.016),
+            highlight_rgb=(0.034, 0.015, -0.026),
+        )
+        out_img = Image.fromarray((arr * 255.0).round().astype(np.uint8), mode="RGB")
+        out_img = _apply_halation_bloom(out_img, strength=0.11)
+        return out_img.filter(ImageFilter.UnsharpMask(radius=2.0, percent=30, threshold=4))
 
     return apply_procedural_filmic_grade(
         img, desaturation_factor=desaturation_factor, split_tone_strength=1.0

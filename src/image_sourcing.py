@@ -636,6 +636,111 @@ def _fetch_pinterest_board_rss(
     return None
 
 
+def _fetch_mixed_cinematic_candidate(
+    query: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+    batch_ids: set[str],
+    cached_pinterest_pins: list[dict] | None,
+    gemini_api_key: str,
+    gemini_model: str,
+    rejection_lessons: list[str] | None = None,
+) -> SourcedImage | None:
+    """
+    Gathers candidates from BOTH Pinterest boards and Wallhaven gaming, then lets
+    Gemini Vision pick the single most cinematic upright image across all sources.
+    """
+    mixed_pool: list[dict] = []
+
+    if cached_pinterest_pins:
+        unused_pins = [
+            p for p in cached_pinterest_pins if p["id"] not in exclude_ids and p["id"] not in batch_ids
+        ]
+        if not unused_pins:
+            unused_pins = [p for p in cached_pinterest_pins if p["id"] not in batch_ids]
+            random.shuffle(unused_pins)
+        for pin in unused_pins[:6]:
+            if len([c for c in mixed_pool if c.get("_provider") == "pinterest_rss"]) >= 3:
+                break
+            t_url = (pin.get("thumbs") or {}).get("large") or ""
+            if not t_url:
+                continue
+            try:
+                t_resp = requests.get(t_url, timeout=6)
+                if t_resp.ok and t_resp.content:
+                    with Image.open(io.BytesIO(t_resp.content)) as im:
+                        w, h = im.size
+                    if h >= w * 0.85:
+                        mixed_pool.append(
+                            {
+                                "id": pin["id"],
+                                "urls": pin["urls"],
+                                "_thumb_bytes": t_resp.content,
+                                "_provider": "pinterest_rss",
+                            }
+                        )
+            except Exception:
+                continue
+
+    visual_query = query.split("|", 1)[-1].strip()
+    short_query = " ".join(visual_query.split()[:3]) or "valorant"
+    for q in (short_query, "valorant", "elden ring", "cyberpunk 2077"):
+        if len([c for c in mixed_pool if c.get("_provider") == "wallhaven"]) >= 3:
+            break
+        try:
+            resp = requests.get(
+                "https://wallhaven.cc/api/v1/search",
+                headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+                params={"q": q, "categories": "110", "purity": "100", "sorting": "favorites"},
+                timeout=8,
+            )
+            if not resp.ok:
+                continue
+            for item in resp.json().get("data", []):
+                wid = f"wallhaven:{item.get('id')}"
+                if wid in exclude_ids or wid in batch_ids or not item.get("path"):
+                    continue
+                mixed_pool.append(
+                    {
+                        "id": wid,
+                        "urls": [item["path"]],
+                        "thumbs": item.get("thumbs") or {},
+                        "_provider": "wallhaven",
+                    }
+                )
+                if len([c for c in mixed_pool if c.get("_provider") == "wallhaven"]) >= 3:
+                    break
+        except Exception:
+            continue
+
+    if not mixed_pool:
+        return None
+
+    best_idx = _pick_best_candidate_with_gemini(
+        candidates=mixed_pool,
+        slide_context=f"Pick the MOST CINEMATIC visual across sources for: {query}",
+        api_key=gemini_api_key,
+        model_name=gemini_model,
+        rejection_lessons=rejection_lessons,
+    )
+    if best_idx is None:
+        best_idx = 0
+    ordered = [mixed_pool[best_idx]] + [p for i, p in enumerate(mixed_pool) if i != best_idx]
+    for cand in ordered:
+        for img_url in cand["urls"]:
+            try:
+                _download_image(img_url, dest_path)
+                return SourcedImage(
+                    path=dest_path,
+                    provider=str(cand.get("_provider", "mixed")),
+                    source_id=str(cand["id"]),
+                    is_ai_generated=False,
+                )
+            except Exception:
+                continue
+    return None
+
+
 def _provider_order(preferred: str) -> list[str]:
     if preferred in {"pexels", "unsplash", "gemini", "pinterest"}:
         return [preferred]
@@ -691,50 +796,70 @@ def source_visuals_for_slides(
             continue
 
         sourced: SourcedImage | None = None
-        for provider in _provider_order(settings.image_provider):
+        if settings.image_provider == "auto" and settings.gemini_api_key:
             try:
-                if provider == "pinterest" and settings.pinterest_boards:
-                    sourced = _fetch_pinterest_board_rss(
-                        settings.pinterest_boards,
-                        prompt,
-                        dest_path,
-                        exclude,
-                        gemini_api_key=settings.gemini_api_key,
-                        gemini_model=settings.gemini_model,
-                        allow_recycle=(settings.image_provider == "pinterest"),
-                        current_batch_ids=batch_ids,
-                        cached_pins=cached_pinterest_pins,
-                        rejection_lessons=rejection_lessons,
-                    )
-                elif provider == "pexels" and settings.pexels_api_key:
-                    sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
-                elif provider == "unsplash" and settings.unsplash_access_key:
-                    sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)
-                elif provider == "wallhaven":
-                    sourced = _fetch_wallhaven_gaming(
-                        prompt,
-                        dest_path,
-                        exclude,
-                        gemini_api_key=settings.gemini_api_key,
-                        gemini_model=settings.gemini_model,
-                    )
-                elif provider == "openverse":
-                    sourced = _fetch_openverse_internet(prompt, dest_path, exclude)
-                elif provider == "freetogame":
-                    sourced = _fetch_freetogame_pc(dest_path, exclude)
-                elif provider == "gemini" and settings.gemini_api_key:
-                    sourced = _generate_gemini_imagen(
-                        prompt, settings.gemini_api_key, settings.gemini_imagen_model, dest_path
-                    )
-            except Exception as exc:
-                logger.warning("Image sourcing via %s failed for slide %d: %s", provider, idx, exc)
-
-            if sourced is not None:
-                if settings.gemini_api_key and not sourced.is_ai_generated:
+                sourced = _fetch_mixed_cinematic_candidate(
+                    query=prompt,
+                    dest_path=dest_path,
+                    exclude_ids=exclude,
+                    batch_ids=batch_ids,
+                    cached_pinterest_pins=cached_pinterest_pins,
+                    gemini_api_key=settings.gemini_api_key,
+                    gemini_model=settings.gemini_model,
+                    rejection_lessons=rejection_lessons,
+                )
+                if sourced is not None:
                     _auto_orient_image_with_gemini(sourced.path, settings.gemini_api_key)
-                exclude.add(sourced.source_id)
-                batch_ids.add(sourced.source_id)
-                break
+                    exclude.add(sourced.source_id)
+                    batch_ids.add(sourced.source_id)
+            except Exception as exc:
+                logger.warning("Mixed cinematic sourcing failed for slide %d: %s", idx, exc)
+
+        if sourced is None:
+            for provider in _provider_order(settings.image_provider):
+                try:
+                    if provider == "pinterest" and settings.pinterest_boards:
+                        sourced = _fetch_pinterest_board_rss(
+                            settings.pinterest_boards,
+                            prompt,
+                            dest_path,
+                            exclude,
+                            gemini_api_key=settings.gemini_api_key,
+                            gemini_model=settings.gemini_model,
+                            allow_recycle=(settings.image_provider == "pinterest"),
+                            current_batch_ids=batch_ids,
+                            cached_pins=cached_pinterest_pins,
+                            rejection_lessons=rejection_lessons,
+                        )
+                    elif provider == "pexels" and settings.pexels_api_key:
+                        sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
+                    elif provider == "unsplash" and settings.unsplash_access_key:
+                        sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)
+                    elif provider == "wallhaven":
+                        sourced = _fetch_wallhaven_gaming(
+                            prompt,
+                            dest_path,
+                            exclude,
+                            gemini_api_key=settings.gemini_api_key,
+                            gemini_model=settings.gemini_model,
+                        )
+                    elif provider == "openverse":
+                        sourced = _fetch_openverse_internet(prompt, dest_path, exclude)
+                    elif provider == "freetogame":
+                        sourced = _fetch_freetogame_pc(dest_path, exclude)
+                    elif provider == "gemini" and settings.gemini_api_key:
+                        sourced = _generate_gemini_imagen(
+                            prompt, settings.gemini_api_key, settings.gemini_imagen_model, dest_path
+                        )
+                except Exception as exc:
+                    logger.warning("Image sourcing via %s failed for slide %d: %s", provider, idx, exc)
+
+                if sourced is not None:
+                    if settings.gemini_api_key and not sourced.is_ai_generated:
+                        _auto_orient_image_with_gemini(sourced.path, settings.gemini_api_key)
+                    exclude.add(sourced.source_id)
+                    batch_ids.add(sourced.source_id)
+                    break
 
         if sourced is None:
             if allow_offline_fallback:
