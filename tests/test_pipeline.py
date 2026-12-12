@@ -32,6 +32,7 @@ from src.comment_replier import (
 )
 from src.config import load_settings
 from src.content_planner import build_offline_sample_package, parse_post_package
+from src.image_sourcing import _extract_pinterest_image_urls, normalize_pinterest_rss_url
 from src.insights import FormatRatio, PerformanceBrief, compute_distribution_score
 from src.publisher import publish_carousel_post
 from src.renderer import render_post_slides
@@ -292,3 +293,15 @@ def test_publish_carousel_official_v22_flow(monkeypatch: pytest.MonkeyPatch) -> 
     )
     assert res.media_id == "live_999"
     assert not any("/likes" in c[1] for c in calls)
+
+
+def test_pinterest_rss_url_and_hires_extraction() -> None:
+    assert (
+        normalize_pinterest_rss_url("https://www.pinterest.com/lakshay/valorant-art/?invite=1")
+        == "https://www.pinterest.com/lakshay/valorant-art.rss"
+    )
+    urls = _extract_pinterest_image_urls(
+        {"summary": '<img src="https://i.pinimg.com/236x/ab/cd/ef/12345.jpg" />'}
+    )
+    assert urls[0] == "https://i.pinimg.com/originals/ab/cd/ef/12345.jpg"
+    assert "https://i.pinimg.com/736x/ab/cd/ef/12345.jpg" in urls

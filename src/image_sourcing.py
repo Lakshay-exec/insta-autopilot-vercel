@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import urlparse
 
+import feedparser
 import numpy as np
 import requests
 from google import genai
@@ -390,10 +393,112 @@ def _fetch_reddit_gaming_visual(
     return None
 
 
+def normalize_pinterest_rss_url(board_url: str) -> str:
+    """Converts any Pinterest board URL into its official public .rss feed URL."""
+    cleaned = board_url.strip().split("?")[0].rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.endswith(".rss"):
+        return cleaned
+    return f"{cleaned}.rss"
+
+
+def _extract_pinterest_image_urls(entry: dict) -> list[str]:
+    """Extracts pin image URLs from RSS entry and prefers full-res /originals/."""
+    raw_urls: list[str] = []
+    for media in entry.get("media_content", []) or []:
+        if media.get("url"):
+            raw_urls.append(str(media["url"]))
+    summary = str(entry.get("summary") or entry.get("description") or "")
+    raw_urls.extend(re.findall(r'<img[^>]+src=["\']([^"\']+)["\']', summary))
+
+    upgraded: list[str] = []
+    for url in raw_urls:
+        if "pinimg.com/" in url:
+            hi_res = re.sub(r"/(?:\d+x|236x|474x|564x|736x)/", "/originals/", url)
+            if hi_res not in upgraded:
+                upgraded.append(hi_res)
+            med_res = re.sub(r"/(?:\d+x|236x|474x|564x)/", "/736x/", url)
+            if med_res not in upgraded:
+                upgraded.append(med_res)
+        if url not in upgraded:
+            upgraded.append(url)
+    return upgraded
+
+
+def _fetch_pinterest_board_rss(
+    board_urls: list[str],
+    slide_context: str,
+    dest_path: Path,
+    exclude_ids: set[str],
+    gemini_api_key: str = "",
+    gemini_model: str = "gemini-3.8-flash",
+) -> SourcedImage | None:
+    """Fetches curated pins from public Pinterest board .rss feeds with Gemini Vision selection."""
+    if not board_urls:
+        return None
+
+    candidates: list[dict] = []
+    for board_url in board_urls:
+        rss_url = normalize_pinterest_rss_url(board_url)
+        if not rss_url:
+            continue
+        try:
+            resp = requests.get(
+                rss_url,
+                headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+                timeout=12,
+            )
+            if not resp.ok:
+                continue
+            parsed = feedparser.parse(resp.content)
+            for entry in parsed.entries[:30]:
+                pin_id = f"pinterest:{entry.get('id') or entry.get('link') or ''}"
+                if not pin_id or pin_id in exclude_ids:
+                    continue
+                urls = _extract_pinterest_image_urls(entry)
+                if not urls:
+                    continue
+                candidates.append(
+                    {
+                        "id": pin_id,
+                        "urls": urls,
+                        "thumbs": {"large": urls[-1]},
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Pinterest RSS fetch failed for '%s': %s", rss_url, exc)
+
+    if not candidates:
+        return None
+
+    pool = candidates[:6]
+    best_idx = _pick_best_candidate_with_gemini(
+        candidates=pool,
+        slide_context=slide_context,
+        api_key=gemini_api_key,
+        model_name=gemini_model,
+    )
+    ordered = [pool[best_idx]] + [p for i, p in enumerate(pool) if i != best_idx]
+    for cand in ordered:
+        for img_url in cand["urls"]:
+            try:
+                _download_image(img_url, dest_path)
+                return SourcedImage(
+                    path=dest_path,
+                    provider="pinterest_rss",
+                    source_id=cand["id"],
+                    is_ai_generated=False,
+                )
+            except Exception:
+                continue
+    return None
+
+
 def _provider_order(preferred: str) -> list[str]:
     if preferred in {"pexels", "unsplash", "gemini"}:
         return [preferred]
-    return ["pexels", "unsplash", "wallhaven", "openverse", "freetogame", "gemini"]
+    return ["pinterest", "pexels", "unsplash", "wallhaven", "openverse", "freetogame", "gemini"]
 
 
 def source_visuals_for_slides(
@@ -428,7 +533,16 @@ def source_visuals_for_slides(
         sourced: SourcedImage | None = None
         for provider in _provider_order(settings.image_provider):
             try:
-                if provider == "pexels" and settings.pexels_api_key:
+                if provider == "pinterest" and settings.pinterest_boards:
+                    sourced = _fetch_pinterest_board_rss(
+                        settings.pinterest_boards,
+                        prompt,
+                        dest_path,
+                        exclude,
+                        gemini_api_key=settings.gemini_api_key,
+                        gemini_model=settings.gemini_model,
+                    )
+                elif provider == "pexels" and settings.pexels_api_key:
                     sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
                 elif provider == "unsplash" and settings.unsplash_access_key:
                     sourced = _fetch_unsplash(prompt, settings.unsplash_access_key, dest_path, exclude)

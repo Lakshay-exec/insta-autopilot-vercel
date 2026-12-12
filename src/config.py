@@ -60,6 +60,7 @@ class Settings(BaseModel):
     image_provider: Literal["auto", "pexels", "unsplash", "gemini"] = "auto"
     pexels_api_key: str = ""
     unsplash_access_key: str = ""
+    pinterest_boards: list[str] = Field(default_factory=list)
 
     # Niche & Creative Strategy
     niche_name: str = "Story-Worthy Life Quotes, Mindset & Relatable Thoughts with Cinematic Gaming Aesthetics"
@@ -205,6 +206,7 @@ def load_settings(
         image_provider=provider_raw,  # type: ignore[arg-type]
         pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
         unsplash_access_key=os.environ.get("UNSPLASH_ACCESS_KEY", "").strip(),
+        pinterest_boards=_split_csv(os.environ.get("PINTEREST_BOARDS")),
         niche_name=os.environ.get(
             "NICHE_NAME",
             "Story-Worthy Life Quotes, Mindset & Relatable Thoughts with Cinematic Gaming Aesthetics",
