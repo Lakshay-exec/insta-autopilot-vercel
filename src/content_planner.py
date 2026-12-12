@@ -213,6 +213,8 @@ def plan_post(
     preferred_post_type: Literal["single", "carousel"] | None = None,
     theme: str | None = None,
     recent_headlines: list[str] | None = None,
+    rejection_lessons: list[str] | None = None,
+    forced_style: tuple[str, str, str] | None = None,
 ) -> PostPackage:
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY is required for Gemini content planning.")
@@ -248,15 +250,31 @@ def plan_post(
         if brief and brief.last_post_mistake_diagnosis
         else ""
     )
+    lessons_block = ""
+    if rejection_lessons:
+        lessons_block = (
+            "USER REJECTION FEEDBACK (STRICTLY AVOID REPEATING THESE MISTAKES):\n"
+            + json.dumps(rejection_lessons[-12:], indent=2)
+            + "\n\n"
+        )
+    style_override = ""
+    if forced_style:
+        t_style, c_preset, t_pos = forced_style
+        style_override = (
+            f"- REQUIRED STYLE OVERRIDE: typography_style='{t_style}', "
+            f"color_preset='{c_preset}', text_position='{t_pos}'.\n"
+        )
     prompt = (
         f"You are creating an Instagram feed post (static photo or carousel ONLY—never a Reel) "
         f"for the niche: {settings.niche_name}.\n"
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"{mistake_note}"
+        f"{lessons_block}"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
         f"{banned_block}"
         f"{theme_instruction}"
+        f"{style_override}"
         f"- Make this post noticeably sharper, more emotionally resonant, and more save/story-share worthy than the previous one.\n"
         f"- Write short, story-worthy REAL-LIFE quotes, self-belief thoughts, loyalty/growth truths, or dry-humor relatable life lines that people screenshot and add to their Instagram Story. Set post_type='{target_type}'.\n"
         "- STRICT RULE: Do NOT write gameplay tips, 'how to play/aim/win rounds', or gaming lectures! The visuals are cinematic PC/console games (Valorant, Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, God of War, Sekiro), while the TEXT is about real life, mindset, ambition, feelings, and relatable human moments.\n"
@@ -296,7 +314,12 @@ def plan_post(
                         temperature=0.92,
                     ),
                 )
-                return PostPackage.model_validate_json(response.text)
+                pkg = PostPackage.model_validate_json(response.text)
+                if forced_style:
+                    pkg.typography_style = forced_style[0]  # type: ignore[assignment]
+                    pkg.color_preset = forced_style[1]  # type: ignore[assignment]
+                    pkg.text_position = forced_style[2]  # type: ignore[assignment]
+                return pkg
             except Exception as exc:
                 last_exc = exc
                 logger.warning(

@@ -36,6 +36,10 @@ def default_state() -> dict[str, Any]:
         "used_image_ids": [],
         "published_posts": [],
         "replied_comment_ids": [],
+        "telegram_chat_id": "",
+        "pending_drafts": [],
+        "awaiting_rejection_draft_id": "",
+        "rejection_lessons": [],
     }
 
 
@@ -48,6 +52,10 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
         sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-600:]
     if isinstance(sanitized.get("published_posts"), list):
         sanitized["published_posts"] = sanitized["published_posts"][-100:]
+    if isinstance(sanitized.get("pending_drafts"), list):
+        sanitized["pending_drafts"] = sanitized["pending_drafts"][-40:]
+    if isinstance(sanitized.get("rejection_lessons"), list):
+        sanitized["rejection_lessons"] = sanitized["rejection_lessons"][-25:]
     return sanitized
 
 

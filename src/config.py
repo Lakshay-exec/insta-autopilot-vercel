@@ -30,6 +30,12 @@ class Settings(BaseModel):
     cron_secret: str = ""
     webhook_verify_token: str = ""
 
+    # Telegram Approval Bot (24h pre-post review + rejection feedback loop)
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_webhook_secret: str = ""
+    require_telegram_approval: bool = False
+
     # Gemini AI
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.8-flash"
@@ -180,6 +186,11 @@ def load_settings(
         temp_dir=temp_base,
         cron_secret=os.environ.get("CRON_SECRET", "").strip(),
         webhook_verify_token=os.environ.get("WEBHOOK_VERIFY_TOKEN", "").strip(),
+        telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", "").strip(),
+        telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
+        telegram_webhook_secret=os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip(),
+        require_telegram_approval=os.environ.get("REQUIRE_TELEGRAM_APPROVAL", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
         gemini_imagen_model=os.environ.get("GEMINI_IMAGEN_MODEL", "gemini-nano-banana-3").strip()

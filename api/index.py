@@ -7,7 +7,7 @@ import json
 import logging
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +34,13 @@ from src.publisher import (  # noqa: E402
 )
 from src.renderer import render_post_slides  # noqa: E402
 from src.storage import create_storage, default_state  # noqa: E402
+from src.telegram_bot import (  # noqa: E402
+    SAMPLE_STYLE_MATRIX,
+    answer_callback_query,
+    edit_message_reply_markup,
+    send_draft_for_approval,
+    send_message,
+)
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
 from src.valorant_meme import plan_valorant_meme, render_valorant_meme_carousel  # noqa: E402
 
@@ -74,6 +81,252 @@ def _cooldown_active(state: dict[str, Any], min_interval_hours: float, force: bo
         return False
 
 
+def _slot_theme(slot: int | None, theme: str | None) -> str | None:
+    if theme is not None:
+        return theme
+    if slot in (1, 3):
+        return (
+            "Real-life story-worthy mindset, self-belief, loyalty, or relatable life quotes "
+            "(ZERO gameplay tips or gaming lectures) paired with vibrant cinematic Valorant artwork."
+        )
+    if slot in (2, 4):
+        return (
+            "Real-life story-worthy mindset, ambition, peace, or relatable life quotes "
+            "(ZERO gameplay tips or gaming lectures) paired with vibrant cinematic Elden Ring, "
+            "Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, or God of War artwork."
+        )
+    return None
+
+
+def _build_post_artifacts(
+    settings: Settings,
+    state: dict[str, Any],
+    storage: Any,
+    slot: int | None = None,
+    dry_run: bool = False,
+    post_type: Literal["single", "carousel"] | None = None,
+    sample_image: Path | None = None,
+    theme: str | None = None,
+    forced_style: tuple[str, str, str] | None = None,
+) -> tuple[str, Path, PostPackage, list[Path], list[Any]]:
+    """Plans, sources visuals, color-grades, and renders slides into a temp run directory."""
+    resolved_theme = _slot_theme(slot, theme)
+    run_id = uuid.uuid4().hex[:10]
+    work_dir = settings.temp_dir / run_id
+    slides_out_dir = work_dir / "slides"
+    cached_brief = storage.load_performance_brief() if storage is not None else None
+
+    brief: PerformanceBrief
+    if settings.has_ig_credentials() and settings.gemini_api_key:
+        brief = audit_performance(settings, previous_brief=cached_brief)
+        if storage is not None and not dry_run:
+            storage.save_performance_brief(brief)
+    else:
+        brief = cached_brief or build_default_brief(settings.niche_name)
+
+    trends = collect_daily_trends(
+        settings=settings,
+        state=state,
+        allow_network=not (dry_run and not settings.gemini_api_key),
+    )
+
+    lesson_texts = [
+        f"- {item.get('reason', '')} (avoid on {item.get('typography_style', '')}/{item.get('color_preset', '')})"
+        for item in state.get("rejection_lessons", [])
+        if item.get("reason")
+    ]
+
+    package: PostPackage
+    if settings.gemini_api_key:
+        package = plan_post(
+            settings=settings,
+            trends=trends,
+            brief=brief,
+            preferred_post_type=post_type,
+            theme=resolved_theme,
+            recent_headlines=state.get("recent_headlines", []),
+            rejection_lessons=lesson_texts or None,
+            forced_style=forced_style,
+        )
+    elif dry_run:
+        package = build_offline_sample_package(
+            niche_name=settings.niche_name,
+            post_type=post_type or "carousel",
+        )
+    else:
+        raise ValueError("GEMINI_API_KEY is required in live mode.")
+
+    used_image_ids = set(state.get("used_image_ids", []))
+    sourced = source_visuals_for_slides(
+        prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
+        settings=settings,
+        work_dir=work_dir / "raw",
+        used_ids=used_image_ids,
+        sample_image=sample_image,
+        allow_offline_fallback=True,
+    )
+    if any(item.is_ai_generated for item in sourced):
+        package.is_ai_generated = True
+
+    graded_visuals: list[GradedVisual] = []
+    for idx, src_item in enumerate(sourced, start=1):
+        graded_visuals.append(
+            grade_image(
+                source=src_item.path,
+                luts_dir=settings.luts_dir,
+                lut_filename=settings.lut_filename,
+                desaturation_factor=settings.desaturation_factor,
+                vignette_strength=settings.vignette_strength,
+                grain_intensity=settings.grain_intensity,
+                output_path=work_dir / "graded" / f"graded_{idx:02d}.png",
+                grain_seed=100 + idx,
+                color_preset=package.color_preset,
+            )
+        )
+
+    rendered_slides = render_post_slides(
+        package=package,
+        graded_visuals=graded_visuals,
+        settings=settings,
+        output_dir=slides_out_dir,
+    )
+    return run_id, work_dir, package, rendered_slides, sourced
+
+
+def create_and_send_draft(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    slot: int | None,
+    scheduled_date: str,
+    post_type: Literal["single", "carousel"] | None = None,
+    forced_style: tuple[str, str, str] | None = None,
+    label: str = "",
+) -> dict[str, Any]:
+    """Generates a draft, stages its slides in storage, records it in state, and sends to Telegram."""
+    run_id, _work_dir, package, rendered_slides, sourced = _build_post_artifacts(
+        settings=settings,
+        state=state,
+        storage=storage,
+        slot=slot,
+        dry_run=False,
+        post_type=post_type,
+        forced_style=forced_style,
+    )
+    draft_id = uuid.uuid4().hex[:8]
+    slide_keys: list[str] = []
+    slide_urls: list[str] = []
+    if storage is not None:
+        for slide_path in rendered_slides:
+            obj_key, pub_url = storage.upload_slide(slide_path, run_id=f"draft_{draft_id}")
+            slide_keys.append(obj_key)
+            slide_urls.append(pub_url)
+
+    draft: dict[str, Any] = {
+        "draft_id": draft_id,
+        "slot": slot or 1,
+        "scheduled_date": scheduled_date,
+        "status": "pending_approval",
+        "post_type": package.post_type,
+        "typography_style": package.typography_style,
+        "color_preset": package.color_preset,
+        "text_position": package.text_position,
+        "topic_title": package.topic_title,
+        "topic_url": package.topic_url,
+        "caption": package.formatted_caption(),
+        "is_ai_generated": package.is_ai_generated,
+        "slide_urls": slide_urls,
+        "slide_keys": slide_keys,
+        "source_ids": [item.source_id for item in sourced],
+        "headlines": [s.headline for s in package.slides],
+        "telegram_message_id": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
+    if settings.telegram_bot_token and chat_id:
+        msg_id = send_draft_for_approval(
+            token=settings.telegram_bot_token,
+            chat_id=chat_id,
+            draft=draft,
+            local_paths=None if slide_urls else rendered_slides,
+            label=label,
+        )
+        draft["telegram_message_id"] = msg_id
+
+    state["used_image_ids"] = (list(state.get("used_image_ids", [])) + draft["source_ids"])[-300:]
+    state["recent_headlines"] = (list(state.get("recent_headlines", [])) + draft["headlines"])[-120:]
+    record_topic_in_state(state, package.topic_title, package.topic_url)
+    pending = list(state.get("pending_drafts", []))
+    pending.append(draft)
+    state["pending_drafts"] = pending[-40:]
+    if storage is not None:
+        storage.save_state(state)
+    return draft
+
+
+def _publish_approved_draft(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    draft: dict[str, Any],
+    active_token: str,
+) -> dict[str, Any]:
+    """Publishes an approved draft's staged slide_urls to Instagram and cleans up."""
+    slide_urls = list(draft.get("slide_urls") or [])
+    if not slide_urls:
+        raise ValueError(f"Approved draft {draft.get('draft_id')} has no slide URLs.")
+    try:
+        if draft.get("post_type") == "single":
+            pub_result = publish_single_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                image_url=slide_urls[0],
+                caption=draft["caption"],
+                is_ai_generated=bool(draft.get("is_ai_generated", False)),
+            )
+        else:
+            pub_result = publish_carousel_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                image_urls=slide_urls,
+                caption=draft["caption"],
+                is_ai_generated=bool(draft.get("is_ai_generated", False)),
+            )
+    finally:
+        if storage is not None and draft.get("slide_keys"):
+            storage.delete_objects(list(draft["slide_keys"]))
+
+    state["last_post_at"] = pub_result.published_at
+    published_history = list(state.get("published_posts", []))
+    published_history.append(
+        {
+            "media_id": pub_result.media_id,
+            "post_type": pub_result.post_type,
+            "slide_count": pub_result.slide_count,
+            "topic_title": draft.get("topic_title", ""),
+            "published_at": pub_result.published_at,
+            "slot": draft.get("slot"),
+        }
+    )
+    state["published_posts"] = published_history[-100:]
+    state["pending_drafts"] = [
+        d for d in state.get("pending_drafts", []) if d.get("draft_id") != draft.get("draft_id")
+    ]
+    if storage is not None:
+        storage.save_state(state)
+    return {
+        "status": "published",
+        "slot": draft.get("slot"),
+        "draft_id": draft.get("draft_id"),
+        "media_id": pub_result.media_id,
+        "post_type": pub_result.post_type,
+        "slide_count": pub_result.slide_count,
+    }
+
+
 def execute_autopost(
     settings: Settings,
     slot: int | None = None,
@@ -90,7 +343,6 @@ def execute_autopost(
 
     storage = create_storage(settings)
     state = storage.load_state() if storage is not None else default_state()
-    cached_brief = storage.load_performance_brief() if storage is not None else None
 
     if not dry_run and _cooldown_active(state, settings.min_post_interval_hours, force=force):
         return {"status": "skipped_cooldown", "slot": slot}
@@ -105,25 +357,60 @@ def execute_autopost(
             update={"ig_user_id": resolved_ig_id, "ig_access_token": active_token}
         )
 
-    # 2 Valorant-visual posts (slots 1 & 3) + 2 Other-game-visual posts (slots 2 & 4) daily
-    if theme is None and slot in (1, 3):
-        theme = (
-            "Real-life story-worthy mindset, self-belief, loyalty, or relatable life quotes "
-            "(ZERO gameplay tips or gaming lectures) paired with vibrant cinematic Valorant artwork."
-        )
-    elif theme is None and slot in (2, 4):
-        theme = (
-            "Real-life story-worthy mindset, ambition, peace, or relatable life quotes "
-            "(ZERO gameplay tips or gaming lectures) paired with vibrant cinematic Elden Ring, "
-            "Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, or God of War artwork."
-        )
+    # 24h Pre-Publish Telegram Approval Mode
+    if settings.require_telegram_approval and not dry_run and mode != "valorant_meme":
+        assert storage is not None
+        today_iso = datetime.now(timezone.utc).date().isoformat()
+        tomorrow_iso = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+        target_slot = slot or 1
 
-    run_id = uuid.uuid4().hex[:10]
-    work_dir = settings.temp_dir / run_id
-    slides_out_dir = work_dir / "slides"
+        pending_list = list(state.get("pending_drafts", []))
+        approved_due = [
+            d
+            for d in pending_list
+            if d.get("status") == "approved"
+            and (d.get("scheduled_date") or today_iso) <= today_iso
+            and (slot is None or d.get("slot") == target_slot)
+        ]
+        if not approved_due:
+            approved_due = [
+                d
+                for d in pending_list
+                if d.get("status") == "approved" and (d.get("scheduled_date") or today_iso) <= today_iso
+            ]
+
+        publish_summary: dict[str, Any] = {"status": "no_approved_draft_due", "slot": target_slot}
+        if approved_due:
+            publish_summary = _publish_approved_draft(settings, storage, state, approved_due[0], active_token)
+
+        has_tomorrow_draft = any(
+            d.get("scheduled_date") == tomorrow_iso
+            and d.get("slot") == target_slot
+            and d.get("status") in {"pending_approval", "approved"}
+            for d in state.get("pending_drafts", [])
+        )
+        queued_draft_id = None
+        if not has_tomorrow_draft:
+            new_draft = create_and_send_draft(
+                settings=settings,
+                storage=storage,
+                state=state,
+                slot=target_slot,
+                scheduled_date=tomorrow_iso,
+                post_type=post_type,
+            )
+            queued_draft_id = new_draft["draft_id"]
+
+        return {
+            **publish_summary,
+            "queued_for_tomorrow": tomorrow_iso,
+            "queued_draft_id": queued_draft_id,
+        }
 
     # Optional Valorant Photobash Meme Carousel Mode (@peizann-inspired)
     if mode == "valorant_meme":
+        run_id = uuid.uuid4().hex[:10]
+        slides_out_dir = settings.temp_dir / run_id / "slides"
         meme_plan = plan_valorant_meme(settings)
         rendered_slides = render_valorant_meme_carousel(meme_plan, settings, slides_out_dir)
         caption = f"{meme_plan.caption.strip()}\n\n{' '.join(meme_plan.hashtags)}"
@@ -161,73 +448,18 @@ def execute_autopost(
             "slide_count": 3,
         }
 
-    brief: PerformanceBrief
-    if settings.has_ig_credentials() and settings.gemini_api_key:
-        brief = audit_performance(settings, previous_brief=cached_brief)
-        if storage is not None and not dry_run:
-            storage.save_performance_brief(brief)
-    else:
-        brief = cached_brief or build_default_brief(settings.niche_name)
-
-    trends = collect_daily_trends(
+    run_id, work_dir, package, rendered_slides, sourced = _build_post_artifacts(
         settings=settings,
         state=state,
-        allow_network=not (dry_run and not settings.gemini_api_key),
-    )
-
-    package: PostPackage
-    if settings.gemini_api_key:
-        package = plan_post(
-            settings=settings,
-            trends=trends,
-            brief=brief,
-            preferred_post_type=post_type,
-            theme=theme,
-            recent_headlines=state.get("recent_headlines", []),
-        )
-    elif dry_run:
-        package = build_offline_sample_package(
-            niche_name=settings.niche_name,
-            post_type=post_type or "carousel",
-        )
-    else:
-        raise ValueError("GEMINI_API_KEY is required in live mode.")
-
-    used_image_ids = set(state.get("used_image_ids", []))
-
-    sourced = source_visuals_for_slides(
-        prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
-        settings=settings,
-        work_dir=work_dir / "raw",
-        used_ids=used_image_ids,
+        storage=storage,
+        slot=slot,
+        dry_run=dry_run,
+        post_type=post_type,
         sample_image=sample_image,
-        allow_offline_fallback=True,
+        theme=theme,
     )
-    if any(item.is_ai_generated for item in sourced):
-        package.is_ai_generated = True
-
-    graded_visuals: list[GradedVisual] = []
-    for idx, src_item in enumerate(sourced, start=1):
-        graded_visuals.append(
-            grade_image(
-                source=src_item.path,
-                luts_dir=settings.luts_dir,
-                lut_filename=settings.lut_filename,
-                desaturation_factor=settings.desaturation_factor,
-                vignette_strength=settings.vignette_strength,
-                grain_intensity=settings.grain_intensity,
-                output_path=work_dir / "graded" / f"graded_{idx:02d}.png",
-                grain_seed=100 + idx,
-                color_preset=package.color_preset,
-            )
-        )
-
-    rendered_slides = render_post_slides(
-        package=package,
-        graded_visuals=graded_visuals,
-        settings=settings,
-        output_dir=slides_out_dir,
-    )
+    slides_out_dir = work_dir / "slides"
+    used_image_ids = set(state.get("used_image_ids", []))
 
     if dry_run:
         (work_dir / "post_package.json").write_text(
@@ -381,3 +613,202 @@ async def receive_webhook(
 
     results = handle_webhook_comments(payload, settings)
     return {"status": "EVENT_RECEIVED", "processed": results}
+
+
+@app.post("/api/telegram")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_secret: str | None = Header(default=None, alias="X-Telegram-Bot-Api-Secret-Token"),
+) -> dict[str, Any]:
+    """Handles Telegram Approve / Reject callbacks and rejection-reason feedback regeneration."""
+    settings = load_settings()
+    if settings.telegram_webhook_secret and (
+        not x_telegram_secret
+        or not hmac.compare_digest(x_telegram_secret, settings.telegram_webhook_secret)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Telegram webhook secret.")
+
+    update = await request.json()
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    token = settings.telegram_bot_token
+
+    # 1. Handle Inline Button Clicks (Approve / Reject)
+    if "callback_query" in update:
+        cq = update["callback_query"]
+        cq_id = str(cq.get("id", ""))
+        data = str(cq.get("data", ""))
+        msg = cq.get("message") or {}
+        chat_id = str((msg.get("chat") or {}).get("id") or settings.telegram_chat_id or state.get("telegram_chat_id") or "")
+        msg_id = msg.get("message_id")
+
+        if chat_id and not state.get("telegram_chat_id"):
+            state["telegram_chat_id"] = chat_id
+
+        if ":" in data:
+            action, draft_id = data.split(":", 1)
+            drafts = list(state.get("pending_drafts", []))
+            target = next((d for d in drafts if d.get("draft_id") == draft_id), None)
+
+            if target is None:
+                if token and cq_id:
+                    answer_callback_query(token, cq_id, "Draft no longer in queue.")
+                return {"ok": True, "status": "draft_not_found"}
+
+            if action == "approve":
+                target["status"] = "approved"
+                if storage is not None:
+                    storage.save_state(state)
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, f"Approved for {target.get('scheduled_date')}!")
+                    if chat_id and msg_id:
+                        edit_message_reply_markup(token, chat_id, int(msg_id), reply_markup={"inline_keyboard": []})
+                    if chat_id:
+                        send_message(
+                            token,
+                            chat_id,
+                            f"✅ Approved draft `{draft_id}` (Slot {target.get('slot')}, {target.get('scheduled_date')}).",
+                        )
+                return {"ok": True, "status": "approved", "draft_id": draft_id}
+
+            if action == "reject":
+                target["status"] = "awaiting_rejection_reason"
+                state["awaiting_rejection_draft_id"] = draft_id
+                if storage is not None:
+                    storage.save_state(state)
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, "Tell me why you rejected it.")
+                    if chat_id and msg_id:
+                        edit_message_reply_markup(token, chat_id, int(msg_id), reply_markup={"inline_keyboard": []})
+                    if chat_id:
+                        send_message(
+                            token,
+                            chat_id,
+                            f"❌ Rejected `{draft_id}`.\n\n"
+                            "Why did you reject this post? Reply with what to fix "
+                            "(e.g. wrong vibe, text over face, bad quote, font, image) "
+                            "and I'll save that lesson and immediately generate a replacement.",
+                            reply_markup={"force_reply": True, "selective": True},
+                        )
+                return {"ok": True, "status": "awaiting_rejection_reason", "draft_id": draft_id}
+
+    # 2. Handle Text Messages (/start or Rejection Reason)
+    if "message" in update:
+        msg = update["message"]
+        chat_id = str((msg.get("chat") or {}).get("id") or "")
+        text = str(msg.get("text") or "").strip()
+
+        if chat_id and state.get("telegram_chat_id") != chat_id:
+            state["telegram_chat_id"] = chat_id
+            if storage is not None:
+                storage.save_state(state)
+
+        if text.startswith("/start"):
+            if token and chat_id:
+                pending_count = sum(
+                    1 for d in state.get("pending_drafts", []) if d.get("status") == "pending_approval"
+                )
+                approved_count = sum(
+                    1 for d in state.get("pending_drafts", []) if d.get("status") == "approved"
+                )
+                send_message(
+                    token,
+                    chat_id,
+                    f"Connected to insta-autopilot ({settings.brand_handle}).\n"
+                    f"Pending approval: {pending_count} | Approved queue: {approved_count}\n"
+                    f"Learned rejection lessons: {len(state.get('rejection_lessons', []))}",
+                )
+            return {"ok": True, "status": "started", "chat_id": chat_id}
+
+        awaiting_id = str(state.get("awaiting_rejection_draft_id") or "")
+        if awaiting_id and text:
+            drafts = list(state.get("pending_drafts", []))
+            rejected_draft = next((d for d in drafts if d.get("draft_id") == awaiting_id), None)
+            lessons = list(state.get("rejection_lessons", []))
+            lessons.append(
+                {
+                    "reason": text,
+                    "topic_title": (rejected_draft or {}).get("topic_title", ""),
+                    "typography_style": (rejected_draft or {}).get("typography_style", ""),
+                    "color_preset": (rejected_draft or {}).get("color_preset", ""),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            state["rejection_lessons"] = lessons[-25:]
+            state["awaiting_rejection_draft_id"] = ""
+
+            if rejected_draft and storage is not None and rejected_draft.get("slide_keys"):
+                storage.delete_objects(list(rejected_draft["slide_keys"]))
+            state["pending_drafts"] = [d for d in drafts if d.get("draft_id") != awaiting_id]
+            if storage is not None:
+                storage.save_state(state)
+
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    f"Got it — saved lesson: \"{text}\"\nGenerating a fresh replacement post now...",
+                )
+
+            replacement = create_and_send_draft(
+                settings=settings,
+                storage=storage,
+                state=state,
+                slot=(rejected_draft or {}).get("slot", 1),
+                scheduled_date=(rejected_draft or {}).get(
+                    "scheduled_date",
+                    (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat(),
+                ),
+                label="Replacement Draft (lesson applied)",
+            )
+            return {
+                "ok": True,
+                "status": "regenerated",
+                "lesson": text,
+                "replacement_draft_id": replacement["draft_id"],
+            }
+
+    return {"ok": True}
+
+
+@app.get("/api/telegram/send-samples")
+def send_telegram_samples(
+    authorization: str | None = Header(default=None),
+    count: int = Query(default=5, ge=1, le=10),
+    offset: int = Query(default=0, ge=0, le=9),
+) -> dict[str, Any]:
+    """Generates and sends diverse style samples (from SAMPLE_STYLE_MATRIX) to Telegram for testing."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    if not settings.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="TELEGRAM_BOT_TOKEN is not configured.")
+
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
+    if not chat_id:
+        raise HTTPException(
+            status_code=400,
+            detail="No Telegram chat_id found. Send /start to your bot first or set TELEGRAM_CHAT_ID.",
+        )
+
+    batch = SAMPLE_STYLE_MATRIX[offset : offset + count]
+    sent_ids: list[str] = []
+    tomorrow_iso = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+    for idx, (p_type, t_style, c_preset, t_pos, label) in enumerate(batch, start=offset + 1):
+        slot_num = ((idx - 1) % 4) + 1
+        draft = create_and_send_draft(
+            settings=settings,
+            storage=storage,
+            state=state,
+            slot=slot_num,
+            scheduled_date=tomorrow_iso,
+            post_type=p_type,  # type: ignore[arg-type]
+            forced_style=(t_style, c_preset, t_pos),
+            label=label,
+        )
+        sent_ids.append(draft["draft_id"])
+
+    return {"status": "samples_sent", "count": len(sent_ids), "draft_ids": sent_ids}

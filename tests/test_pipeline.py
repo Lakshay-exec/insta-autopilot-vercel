@@ -345,3 +345,65 @@ def test_pinterest_only_recycles_board_pins_when_all_seen(
     assert res.provider == "pinterest_rss"
     assert res.source_id == "pinterest:pin_1"
     assert dest.exists()
+
+
+def test_telegram_approval_and_rejection_feedback_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+    import api.index as api_mod
+    from src.storage import default_state
+
+    mem_state = default_state()
+    mem_state["pending_drafts"] = [
+        {
+            "draft_id": "d111",
+            "slot": 1,
+            "scheduled_date": "2026-12-14",
+            "status": "pending_approval",
+            "post_type": "single",
+            "typography_style": "editorial_serif",
+            "color_preset": "cinematic_warm",
+            "topic_title": "Test topic",
+            "caption": "Test caption",
+            "slide_urls": ["https://example.com/1.jpg"],
+            "slide_keys": ["tmp/drafts/1.jpg"],
+            "headlines": ["Test headline"],
+        }
+    ]
+
+    fake_storage = MagicMock()
+    fake_storage.load_state.side_effect = lambda: mem_state
+    fake_storage.save_state.side_effect = lambda st: mem_state.update(st)
+
+    sent_msgs: list[str] = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-test-token")
+    monkeypatch.setattr(api_mod, "create_storage", lambda s: fake_storage)
+    monkeypatch.setattr(api_mod, "answer_callback_query", lambda *a, **kw: None)
+    monkeypatch.setattr(api_mod, "edit_message_reply_markup", lambda *a, **kw: None)
+    monkeypatch.setattr(api_mod, "send_message", lambda tok, cid, txt, **kw: sent_msgs.append(txt) or {"result": {"message_id": 1}})
+    monkeypatch.setattr(
+        api_mod,
+        "create_and_send_draft",
+        lambda **kw: {"draft_id": "d222", "slot": kw.get("slot", 1), "scheduled_date": kw.get("scheduled_date")},
+    )
+
+    client = TestClient(api_mod.app)
+
+    # 1. Click Reject
+    r_rej = client.post(
+        "/api/telegram",
+        json={"callback_query": {"id": "cq1", "data": "reject:d111", "message": {"chat": {"id": 999}, "message_id": 10}}},
+    )
+    assert r_rej.status_code == 200
+    assert r_rej.json()["status"] == "awaiting_rejection_reason"
+    assert mem_state["awaiting_rejection_draft_id"] == "d111"
+
+    # 2. Reply with reason -> saves lesson & triggers replacement
+    r_txt = client.post(
+        "/api/telegram",
+        json={"message": {"chat": {"id": 999}, "text": "Text was covering the face"}},
+    )
+    assert r_txt.status_code == 200
+    assert r_txt.json()["status"] == "regenerated"
+    assert r_txt.json()["replacement_draft_id"] == "d222"
+    assert mem_state["rejection_lessons"][-1]["reason"] == "Text was covering the face"
+    assert fake_storage.delete_objects.called
