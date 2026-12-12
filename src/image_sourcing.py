@@ -444,41 +444,43 @@ def _fetch_pinterest_board_rss(
     gemini_model: str = "gemini-3.8-flash",
     allow_recycle: bool = False,
     current_batch_ids: set[str] | None = None,
+    cached_pins: list[dict] | None = None,
 ) -> SourcedImage | None:
     """Fetches curated pins from public Pinterest board .rss feeds with Gemini Vision selection."""
     if not board_urls:
         return None
 
-    all_pins: list[dict] = []
-    for board_url in board_urls:
-        rss_url = normalize_pinterest_rss_url(board_url)
-        if not rss_url:
-            continue
-        try:
-            resp = requests.get(
-                rss_url,
-                headers={"User-Agent": "insta-autopilot-vercel/1.0"},
-                timeout=12,
-            )
-            if not resp.ok:
+    all_pins: list[dict] = list(cached_pins) if cached_pins is not None else []
+    if cached_pins is None:
+        for board_url in board_urls:
+            rss_url = normalize_pinterest_rss_url(board_url)
+            if not rss_url:
                 continue
-            parsed = feedparser.parse(resp.content)
-            for entry in parsed.entries[:50]:
-                pin_id = f"pinterest:{entry.get('id') or entry.get('link') or ''}"
-                if not pin_id:
-                    continue
-                urls = _extract_pinterest_image_urls(entry)
-                if not urls:
-                    continue
-                all_pins.append(
-                    {
-                        "id": pin_id,
-                        "urls": urls,
-                        "thumbs": {"large": urls[-1]},
-                    }
+            try:
+                resp = requests.get(
+                    rss_url,
+                    headers={"User-Agent": "insta-autopilot-vercel/1.0"},
+                    timeout=12,
                 )
-        except Exception as exc:
-            logger.warning("Pinterest RSS fetch failed for '%s': %s", rss_url, exc)
+                if not resp.ok:
+                    continue
+                parsed = feedparser.parse(resp.content)
+                for entry in parsed.entries[:50]:
+                    pin_id = f"pinterest:{entry.get('id') or entry.get('link') or ''}"
+                    if not pin_id:
+                        continue
+                    urls = _extract_pinterest_image_urls(entry)
+                    if not urls:
+                        continue
+                    all_pins.append(
+                        {
+                            "id": pin_id,
+                            "urls": urls,
+                            "thumbs": {"large": urls[-1]},
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("Pinterest RSS fetch failed for '%s': %s", rss_url, exc)
 
     if not all_pins:
         return None
@@ -493,7 +495,7 @@ def _fetch_pinterest_board_rss(
     if not candidates:
         return None
 
-    pool = candidates[:6]
+    pool = candidates[:4]
     best_idx = _pick_best_candidate_with_gemini(
         candidates=pool,
         slide_context=slide_context,
@@ -534,6 +536,23 @@ def source_visuals_for_slides(
     batch_ids: set[str] = set()
     results: list[SourcedImage] = []
     work_dir.mkdir(parents=True, exist_ok=True)
+    cached_pinterest_pins: list[dict] | None = None
+    if settings.pinterest_boards and settings.image_provider in {"auto", "pinterest"}:
+        cached_pinterest_pins = []
+        for board_url in settings.pinterest_boards:
+            rss_url = normalize_pinterest_rss_url(board_url)
+            if not rss_url:
+                continue
+            try:
+                resp = requests.get(rss_url, headers={"User-Agent": "insta-autopilot-vercel/1.0"}, timeout=12)
+                if resp.ok:
+                    for entry in feedparser.parse(resp.content).entries[:50]:
+                        pid = f"pinterest:{entry.get('id') or entry.get('link') or ''}"
+                        urls = _extract_pinterest_image_urls(entry)
+                        if pid and urls:
+                            cached_pinterest_pins.append({"id": pid, "urls": urls, "thumbs": {"large": urls[-1]}})
+            except Exception:
+                pass
 
     for idx, prompt in enumerate(prompts, start=1):
         dest_path = work_dir / f"raw_slide_{idx:02d}.png"
@@ -565,6 +584,7 @@ def source_visuals_for_slides(
                         gemini_model=settings.gemini_model,
                         allow_recycle=(settings.image_provider == "pinterest"),
                         current_batch_ids=batch_ids,
+                        cached_pins=cached_pinterest_pins,
                     )
                 elif provider == "pexels" and settings.pexels_api_key:
                     sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
