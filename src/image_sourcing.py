@@ -34,6 +34,46 @@ class SourcedImage:
     is_ai_generated: bool = False
 
 
+def compute_image_dhash(img: Image.Image) -> str:
+    """Computes a 64-bit perceptual difference hash (16-char hex) for duplicate/ban detection."""
+    gray = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+    arr = np.asarray(gray, dtype=np.int16)
+    bits = (arr[:, 1:] > arr[:, :-1]).flatten()
+    val = 0
+    for b in bits:
+        val = (val << 1) | int(bool(b))
+    return f"{val:016x}"
+
+
+def is_dhash_banned(
+    image_source: bytes | Path | Image.Image,
+    banned_hashes: set[str] | None,
+    max_distance: int = 8,
+) -> bool:
+    """Returns True if the image visually matches any banned perceptual hash."""
+    if not banned_hashes:
+        return False
+    try:
+        if isinstance(image_source, Image.Image):
+            cand_hex = compute_image_dhash(image_source)
+        elif isinstance(image_source, Path):
+            with Image.open(image_source) as im:
+                cand_hex = compute_image_dhash(im)
+        else:
+            with Image.open(io.BytesIO(image_source)) as im:
+                cand_hex = compute_image_dhash(im)
+        cand_int = int(cand_hex, 16)
+        for bh in banned_hashes:
+            try:
+                if (cand_int ^ int(bh, 16)).bit_count() <= max_distance:
+                    return True
+            except ValueError:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 def _download_image(url: str, dest_path: Path) -> Path:
     resp = requests.get(url, timeout=25)
     resp.raise_for_status()
@@ -287,6 +327,7 @@ def _fetch_wallhaven_gaming(
     exclude_ids: set[str],
     gemini_api_key: str = "",
     gemini_model: str = "gemini-3.5-flash-lite",
+    banned_hashes: set[str] | None = None,
 ) -> SourcedImage | None:
     """
     Fetches clean SFW high-res PC/console game artwork from Wallhaven and uses
@@ -342,6 +383,9 @@ def _fetch_wallhaven_gaming(
                 wid = f"wallhaven:{item.get('id')}"
                 try:
                     _download_image(item["path"], dest_path)
+                    if is_dhash_banned(dest_path, banned_hashes):
+                        dest_path.unlink(missing_ok=True)
+                        continue
                     return SourcedImage(path=dest_path, provider="wallhaven", source_id=wid, is_ai_generated=False)
                 except Exception:
                     continue
@@ -536,6 +580,7 @@ def _fetch_pinterest_board_rss(
     cached_pins: list[dict] | None = None,
     rejection_lessons: list[str] | None = None,
     banned_ids: set[str] | None = None,
+    banned_hashes: set[str] | None = None,
 ) -> SourcedImage | None:
     """Fetches curated pins from public Pinterest board .rss feeds with Gemini Vision selection."""
     if not board_urls:
@@ -653,6 +698,7 @@ def _fetch_mixed_cinematic_candidate(
     gemini_model: str,
     rejection_lessons: list[str] | None = None,
     banned_ids: set[str] | None = None,
+    banned_hashes: set[str] | None = None,
 ) -> SourcedImage | None:
     """
     Gathers candidates from BOTH Pinterest boards and Wallhaven gaming, then lets
@@ -671,8 +717,8 @@ def _fetch_mixed_cinematic_candidate(
             unused_pins = [
                 p for p in cached_pinterest_pins if p["id"] not in batch_ids and p["id"] not in banned
             ]
-            random.shuffle(unused_pins)
-        for pin in unused_pins[:4]:
+        random.shuffle(unused_pins)
+        for pin in unused_pins[:8]:
             if len([c for c in mixed_pool if c.get("_provider") == "pinterest_rss"]) >= 2:
                 break
             t_url = (pin.get("thumbs") or {}).get("large") or ""
@@ -682,6 +728,8 @@ def _fetch_mixed_cinematic_candidate(
                 t_resp = requests.get(t_url, timeout=3)
                 if t_resp.ok and t_resp.content:
                     with Image.open(io.BytesIO(t_resp.content)) as im:
+                        if is_dhash_banned(im, banned_hashes):
+                            continue
                         w, h = im.size
                     if h >= w * 0.85:
                         mixed_pool.append(
@@ -697,6 +745,7 @@ def _fetch_mixed_cinematic_candidate(
 
     visual_query = query.split("|", 1)[-1].strip()
     short_query = " ".join(visual_query.split()[:3]) or "valorant"
+    sort_mode = random.choice(["toplist", "favorites", "views", "random"])
     for q in (short_query, "valorant"):
         if len([c for c in mixed_pool if c.get("_provider") == "wallhaven"]) >= 3:
             break
@@ -704,7 +753,7 @@ def _fetch_mixed_cinematic_candidate(
             resp = requests.get(
                 "https://wallhaven.cc/api/v1/search",
                 headers={"User-Agent": "insta-autopilot-vercel/1.0"},
-                params={"q": q, "categories": "110", "purity": "100", "sorting": "favorites"},
+                params={"q": q, "categories": "110", "purity": "100", "sorting": sort_mode, "page": random.randint(1, 2)},
                 timeout=4,
             )
             if not resp.ok:
@@ -713,14 +762,32 @@ def _fetch_mixed_cinematic_candidate(
                 wid = f"wallhaven:{item.get('id')}"
                 if wid in exclude_ids or wid in batch_ids or wid in banned or not item.get("path"):
                     continue
-                mixed_pool.append(
-                    {
-                        "id": wid,
-                        "urls": [item["path"]],
-                        "thumbs": item.get("thumbs") or {},
-                        "_provider": "wallhaven",
-                    }
-                )
+                t_url = (item.get("thumbs") or {}).get("large") or (item.get("thumbs") or {}).get("small")
+                if t_url and banned_hashes:
+                    try:
+                        tr = requests.get(t_url, timeout=3)
+                        if tr.ok and is_dhash_banned(tr.content, banned_hashes):
+                            continue
+                        mixed_pool.append(
+                            {
+                                "id": wid,
+                                "urls": [item["path"]],
+                                "_thumb_bytes": tr.content if tr.ok else None,
+                                "thumbs": item.get("thumbs") or {},
+                                "_provider": "wallhaven",
+                            }
+                        )
+                    except Exception:
+                        continue
+                else:
+                    mixed_pool.append(
+                        {
+                            "id": wid,
+                            "urls": [item["path"]],
+                            "thumbs": item.get("thumbs") or {},
+                            "_provider": "wallhaven",
+                        }
+                    )
                 if len([c for c in mixed_pool if c.get("_provider") == "wallhaven"]) >= 3:
                     break
         except Exception:
@@ -743,6 +810,9 @@ def _fetch_mixed_cinematic_candidate(
         for img_url in cand["urls"]:
             try:
                 _download_image(img_url, dest_path)
+                if is_dhash_banned(dest_path, banned_hashes):
+                    dest_path.unlink(missing_ok=True)
+                    continue
                 return SourcedImage(
                     path=dest_path,
                     provider=str(cand.get("_provider", "mixed")),
@@ -769,8 +839,10 @@ def source_visuals_for_slides(
     allow_offline_fallback: bool = False,
     rejection_lessons: list[str] | None = None,
     banned_ids: set[str] | None = None,
+    banned_hashes: set[str] | None = None,
 ) -> list[SourcedImage]:
     banned = set(banned_ids or set())
+    b_hashes = set(banned_hashes or set())
     exclude = set(used_ids or set()) | banned
     batch_ids: set[str] = set()
     results: list[SourcedImage] = []
@@ -823,6 +895,7 @@ def source_visuals_for_slides(
                     gemini_model=settings.gemini_model,
                     rejection_lessons=rejection_lessons,
                     banned_ids=banned,
+                    banned_hashes=b_hashes,
                 )
                 if sourced is not None:
                     _auto_orient_image_with_gemini(sourced.path, settings.gemini_api_key)
@@ -847,6 +920,7 @@ def source_visuals_for_slides(
                             cached_pins=cached_pinterest_pins,
                             rejection_lessons=rejection_lessons,
                             banned_ids=banned,
+                            banned_hashes=b_hashes,
                         )
                     elif provider == "pexels" and settings.pexels_api_key:
                         sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
@@ -859,6 +933,7 @@ def source_visuals_for_slides(
                             exclude,
                             gemini_api_key=settings.gemini_api_key,
                             gemini_model=settings.gemini_model,
+                            banned_hashes=b_hashes,
                         )
                     elif provider == "openverse":
                         sourced = _fetch_openverse_internet(prompt, dest_path, exclude)

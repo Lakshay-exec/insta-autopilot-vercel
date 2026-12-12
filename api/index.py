@@ -23,7 +23,7 @@ from src.color_grade import GradedVisual, grade_image  # noqa: E402
 from src.comment_replier import handle_webhook_comments, verify_meta_signature  # noqa: E402
 from src.config import Settings, load_settings  # noqa: E402
 from src.content_planner import PostPackage, SlideContent, build_offline_sample_package, plan_post  # noqa: E402
-from src.image_sourcing import source_visuals_for_slides  # noqa: E402
+from src.image_sourcing import compute_image_dhash, source_visuals_for_slides  # noqa: E402
 from src.insights import PerformanceBrief, audit_performance, build_default_brief  # noqa: E402
 from src.publisher import (  # noqa: E402
     auto_refresh_ig_token,
@@ -192,6 +192,7 @@ def _build_post_artifacts(
 
     used_image_ids = set(state.get("used_image_ids", []))
     banned_image_ids = set(state.get("banned_image_ids", []))
+    banned_image_hashes = set(state.get("banned_image_hashes", []))
     sourced = source_visuals_for_slides(
         prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
         settings=settings,
@@ -201,6 +202,7 @@ def _build_post_artifacts(
         allow_offline_fallback=True,
         rejection_lessons=lesson_texts or None,
         banned_ids=banned_image_ids,
+        banned_hashes=banned_image_hashes,
     )
     if any(item.is_ai_generated for item in sourced):
         package.is_ai_generated = True
@@ -933,10 +935,23 @@ def _handle_specific_rejection(
     draft_id = str(draft.get("draft_id", ""))
     token = settings.telegram_bot_token
 
-    if reason_mode == "regen_all":
+    if reason_mode in {"regen_all", "ban_image"}:
         banned = list(state.get("banned_image_ids", []))
         banned.extend(list(draft.get("source_ids") or []))
         state["banned_image_ids"] = list(dict.fromkeys(banned))[-1000:]
+        b_hashes = list(state.get("banned_image_hashes", []))
+        for u in list(draft.get("bg_urls") or draft.get("slide_urls") or []):
+            try:
+                r_img = _req.get(u, timeout=10)
+                if r_img.ok and r_img.content:
+                    import io as _io
+                    with _PILImage.open(_io.BytesIO(r_img.content)) as im:
+                        b_hashes.append(compute_image_dhash(im))
+            except Exception:
+                continue
+        state["banned_image_hashes"] = list(dict.fromkeys(b_hashes))[-1000:]
+
+    if reason_mode == "regen_all":
         return _finalize_rejection_and_regenerate(
             settings=settings,
             storage=storage,
@@ -953,9 +968,6 @@ def _handle_specific_rejection(
     tags = list(draft.get("accent_tags") or ["MINDSET"] * len(headlines))
 
     if reason_mode == "ban_image":
-        banned = list(state.get("banned_image_ids", []))
-        banned.extend(list(draft.get("source_ids") or []))
-        state["banned_image_ids"] = list(dict.fromkeys(banned))[-1000:]
         sourced = source_visuals_for_slides(
             prompts=[f"{h} | {vp}" for h, vp in zip(headlines, vprompts)],
             settings=settings,
@@ -963,6 +975,7 @@ def _handle_specific_rejection(
             used_ids=set(state.get("used_image_ids", [])),
             allow_offline_fallback=True,
             banned_ids=set(state["banned_image_ids"]),
+            banned_hashes=set(state.get("banned_image_hashes", [])),
         )
         graded_visuals = [
             grade_image(

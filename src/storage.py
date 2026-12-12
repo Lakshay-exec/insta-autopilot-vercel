@@ -35,6 +35,7 @@ def default_state() -> dict[str, Any]:
         "recent_headlines": [],
         "used_image_ids": [],
         "banned_image_ids": [],
+        "banned_image_hashes": [],
         "published_posts": [],
         "replied_comment_ids": [],
         "telegram_chat_id": "",
@@ -67,6 +68,8 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
         sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-800:]
     if isinstance(sanitized.get("banned_image_ids"), list):
         sanitized["banned_image_ids"] = sanitized["banned_image_ids"][-1000:]
+    if isinstance(sanitized.get("banned_image_hashes"), list):
+        sanitized["banned_image_hashes"] = sanitized["banned_image_hashes"][-1000:]
     if isinstance(sanitized.get("published_posts"), list):
         sanitized["published_posts"] = sanitized["published_posts"][-150:]
     if isinstance(sanitized.get("pending_drafts"), list):

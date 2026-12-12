@@ -489,3 +489,14 @@ def test_telegram_three_boxes_and_carousel_slide_picker(monkeypatch: pytest.Monk
     assert r_skip.json()["status"] == "regenerated"
     assert mem_state["compounding_stats"]["rejected_count"] >= 1
     assert mem_state["compounding_stats"]["iteration"] >= 1
+
+
+def test_perceptual_dhash_blocks_banned_reuploads() -> None:
+    from src.image_sourcing import compute_image_dhash, is_dhash_banned
+
+    img = _make_sample_rgb(600, 750)
+    dhash = compute_image_dhash(img)
+    assert len(dhash) == 16
+    # Slightly resized/recompressed copy should still match as banned
+    reupload = img.resize((400, 500), Image.Resampling.BILINEAR)
+    assert is_dhash_banned(reupload, {dhash}) is True
