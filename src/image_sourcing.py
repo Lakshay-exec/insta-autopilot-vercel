@@ -535,6 +535,7 @@ def _fetch_pinterest_board_rss(
     current_batch_ids: set[str] | None = None,
     cached_pins: list[dict] | None = None,
     rejection_lessons: list[str] | None = None,
+    banned_ids: set[str] | None = None,
 ) -> SourcedImage | None:
     """Fetches curated pins from public Pinterest board .rss feeds with Gemini Vision selection."""
     if not board_urls:
@@ -575,11 +576,16 @@ def _fetch_pinterest_board_rss(
     if not all_pins:
         return None
 
+    banned = banned_ids or set()
     batch_used = current_batch_ids or set()
-    candidates = [p for p in all_pins if p["id"] not in exclude_ids and p["id"] not in batch_used]
+    candidates = [
+        p for p in all_pins
+        if p["id"] not in exclude_ids and p["id"] not in batch_used and p["id"] not in banned
+    ]
     if not candidates and allow_recycle:
-        # Repeat from the board when all pins were previously used, preferring pins not in this carousel
-        candidates = [p for p in all_pins if p["id"] not in batch_used] or list(all_pins)
+        candidates = [
+            p for p in all_pins if p["id"] not in batch_used and p["id"] not in banned
+        ] or [p for p in all_pins if p["id"] not in banned]
         random.shuffle(candidates)
 
     if not candidates:
@@ -646,28 +652,34 @@ def _fetch_mixed_cinematic_candidate(
     gemini_api_key: str,
     gemini_model: str,
     rejection_lessons: list[str] | None = None,
+    banned_ids: set[str] | None = None,
 ) -> SourcedImage | None:
     """
     Gathers candidates from BOTH Pinterest boards and Wallhaven gaming, then lets
     Gemini Vision pick the single most cinematic upright image across all sources.
     """
     mixed_pool: list[dict] = []
+    banned = banned_ids or set()
 
     if cached_pinterest_pins:
         unused_pins = [
-            p for p in cached_pinterest_pins if p["id"] not in exclude_ids and p["id"] not in batch_ids
+            p
+            for p in cached_pinterest_pins
+            if p["id"] not in exclude_ids and p["id"] not in batch_ids and p["id"] not in banned
         ]
         if not unused_pins:
-            unused_pins = [p for p in cached_pinterest_pins if p["id"] not in batch_ids]
+            unused_pins = [
+                p for p in cached_pinterest_pins if p["id"] not in batch_ids and p["id"] not in banned
+            ]
             random.shuffle(unused_pins)
-        for pin in unused_pins[:6]:
-            if len([c for c in mixed_pool if c.get("_provider") == "pinterest_rss"]) >= 3:
+        for pin in unused_pins[:4]:
+            if len([c for c in mixed_pool if c.get("_provider") == "pinterest_rss"]) >= 2:
                 break
             t_url = (pin.get("thumbs") or {}).get("large") or ""
             if not t_url:
                 continue
             try:
-                t_resp = requests.get(t_url, timeout=6)
+                t_resp = requests.get(t_url, timeout=3)
                 if t_resp.ok and t_resp.content:
                     with Image.open(io.BytesIO(t_resp.content)) as im:
                         w, h = im.size
@@ -685,7 +697,7 @@ def _fetch_mixed_cinematic_candidate(
 
     visual_query = query.split("|", 1)[-1].strip()
     short_query = " ".join(visual_query.split()[:3]) or "valorant"
-    for q in (short_query, "valorant", "elden ring", "cyberpunk 2077"):
+    for q in (short_query, "valorant"):
         if len([c for c in mixed_pool if c.get("_provider") == "wallhaven"]) >= 3:
             break
         try:
@@ -693,13 +705,13 @@ def _fetch_mixed_cinematic_candidate(
                 "https://wallhaven.cc/api/v1/search",
                 headers={"User-Agent": "insta-autopilot-vercel/1.0"},
                 params={"q": q, "categories": "110", "purity": "100", "sorting": "favorites"},
-                timeout=8,
+                timeout=4,
             )
             if not resp.ok:
                 continue
             for item in resp.json().get("data", []):
                 wid = f"wallhaven:{item.get('id')}"
-                if wid in exclude_ids or wid in batch_ids or not item.get("path"):
+                if wid in exclude_ids or wid in batch_ids or wid in banned or not item.get("path"):
                     continue
                 mixed_pool.append(
                     {
@@ -756,8 +768,10 @@ def source_visuals_for_slides(
     sample_image: Path | None = None,
     allow_offline_fallback: bool = False,
     rejection_lessons: list[str] | None = None,
+    banned_ids: set[str] | None = None,
 ) -> list[SourcedImage]:
-    exclude = set(used_ids or set())
+    banned = set(banned_ids or set())
+    exclude = set(used_ids or set()) | banned
     batch_ids: set[str] = set()
     results: list[SourcedImage] = []
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -808,6 +822,7 @@ def source_visuals_for_slides(
                     gemini_api_key=settings.gemini_api_key,
                     gemini_model=settings.gemini_model,
                     rejection_lessons=rejection_lessons,
+                    banned_ids=banned,
                 )
                 if sourced is not None:
                     _auto_orient_image_with_gemini(sourced.path, settings.gemini_api_key)
@@ -831,6 +846,7 @@ def source_visuals_for_slides(
                             current_batch_ids=batch_ids,
                             cached_pins=cached_pinterest_pins,
                             rejection_lessons=rejection_lessons,
+                            banned_ids=banned,
                         )
                     elif provider == "pexels" and settings.pexels_api_key:
                         sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)

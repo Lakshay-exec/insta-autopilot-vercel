@@ -34,6 +34,7 @@ def default_state() -> dict[str, Any]:
         "recent_topics": [],
         "recent_headlines": [],
         "used_image_ids": [],
+        "banned_image_ids": [],
         "published_posts": [],
         "replied_comment_ids": [],
         "telegram_chat_id": "",
@@ -49,7 +50,7 @@ def default_state() -> dict[str, Any]:
             "niche": "Cinematic PC & console game quotes (Valorant, Elden Ring, Cyberpunk 2077, RDR2, Ghost of Tsushima) blending game atmosphere with sharp real-life mindset",
             "post_format": "single",
             "posts_per_day": 1,
-            "quality_passes": 10,
+            "quality_passes": 3,
             "setup_step": "",
             "ig_user_id": "",
             "ig_username": "",
@@ -64,6 +65,8 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
             sanitized[key] = sanitized[key][-400:]
     if isinstance(sanitized.get("seen_topic_hashes"), list):
         sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-800:]
+    if isinstance(sanitized.get("banned_image_ids"), list):
+        sanitized["banned_image_ids"] = sanitized["banned_image_ids"][-1000:]
     if isinstance(sanitized.get("published_posts"), list):
         sanitized["published_posts"] = sanitized["published_posts"][-150:]
     if isinstance(sanitized.get("pending_drafts"), list):

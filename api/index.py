@@ -130,7 +130,8 @@ def _build_post_artifacts(
     sample_image: Path | None = None,
     theme: str | None = None,
     forced_style: tuple[str, str, str] | None = None,
-) -> tuple[str, Path, PostPackage, list[Path], list[Any]]:
+    skip_insights_audit: bool = False,
+) -> tuple[str, Path, PostPackage, list[Path], list[Any], list[GradedVisual]]:
     """Plans, sources visuals, color-grades, and renders slides into a temp run directory."""
     resolved_theme = _slot_theme(slot, theme)
     run_id = uuid.uuid4().hex[:10]
@@ -139,7 +140,7 @@ def _build_post_artifacts(
     cached_brief = storage.load_performance_brief() if storage is not None else None
 
     brief: PerformanceBrief
-    if settings.has_ig_credentials() and settings.gemini_api_key:
+    if not skip_insights_audit and settings.has_ig_credentials() and settings.gemini_api_key:
         brief = audit_performance(settings, previous_brief=cached_brief)
         if storage is not None and not dry_run:
             storage.save_performance_brief(brief)
@@ -190,6 +191,7 @@ def _build_post_artifacts(
         raise ValueError("GEMINI_API_KEY is required in live mode.")
 
     used_image_ids = set(state.get("used_image_ids", []))
+    banned_image_ids = set(state.get("banned_image_ids", []))
     sourced = source_visuals_for_slides(
         prompts=[f"{s.headline} | {s.visual_prompt}" for s in package.slides],
         settings=settings,
@@ -198,6 +200,7 @@ def _build_post_artifacts(
         sample_image=sample_image,
         allow_offline_fallback=True,
         rejection_lessons=lesson_texts or None,
+        banned_ids=banned_image_ids,
     )
     if any(item.is_ai_generated for item in sourced):
         package.is_ai_generated = True
@@ -224,7 +227,7 @@ def _build_post_artifacts(
         settings=settings,
         output_dir=slides_out_dir,
     )
-    return run_id, work_dir, package, rendered_slides, sourced
+    return run_id, work_dir, package, rendered_slides, sourced, graded_visuals
 
 
 def create_and_send_draft(
@@ -238,7 +241,7 @@ def create_and_send_draft(
     label: str = "",
 ) -> dict[str, Any]:
     """Generates a draft, stages its slides in storage, records it in state, and sends to Telegram."""
-    run_id, _work_dir, package, rendered_slides, sourced = _build_post_artifacts(
+    run_id, _work_dir, package, rendered_slides, sourced, graded_visuals = _build_post_artifacts(
         settings=settings,
         state=state,
         storage=storage,
@@ -246,15 +249,23 @@ def create_and_send_draft(
         dry_run=False,
         post_type=post_type,
         forced_style=forced_style,
+        skip_insights_audit=True,
     )
     draft_id = uuid.uuid4().hex[:8]
     slide_keys: list[str] = []
     slide_urls: list[str] = []
+    bg_keys: list[str] = []
+    bg_urls: list[str] = []
     if storage is not None:
         for slide_path in rendered_slides:
             obj_key, pub_url = storage.upload_slide(slide_path, run_id=f"draft_{draft_id}")
             slide_keys.append(obj_key)
             slide_urls.append(pub_url)
+        for gv in graded_visuals:
+            if gv.background_path and gv.background_path.exists():
+                bk, bu = storage.upload_slide(gv.background_path, run_id=f"bg_{draft_id}")
+                bg_keys.append(bk)
+                bg_urls.append(bu)
 
     draft: dict[str, Any] = {
         "draft_id": draft_id,
@@ -271,6 +282,8 @@ def create_and_send_draft(
         "is_ai_generated": package.is_ai_generated,
         "slide_urls": slide_urls,
         "slide_keys": slide_keys,
+        "bg_urls": bg_urls,
+        "bg_keys": bg_keys,
         "source_ids": [item.source_id for item in sourced],
         "headlines": [s.headline for s in package.slides],
         "visual_prompts": [s.visual_prompt for s in package.slides],
@@ -474,8 +487,10 @@ def _publish_approved_draft(
                 is_ai_generated=bool(draft.get("is_ai_generated", False)),
             )
     finally:
-        if storage is not None and draft.get("slide_keys"):
-            storage.delete_objects(list(draft["slide_keys"]))
+        if storage is not None:
+            del_keys = list(draft.get("slide_keys") or []) + list(draft.get("bg_keys") or [])
+            if del_keys:
+                storage.delete_objects(del_keys)
 
     state["last_post_at"] = pub_result.published_at
     published_history = list(state.get("published_posts", []))
@@ -635,7 +650,7 @@ def execute_autopost(
             "slide_count": 3,
         }
 
-    run_id, work_dir, package, rendered_slides, sourced = _build_post_artifacts(
+    run_id, work_dir, package, rendered_slides, sourced, _graded = _build_post_artifacts(
         settings=settings,
         state=state,
         storage=storage,
@@ -860,8 +875,10 @@ def _finalize_rejection_and_regenerate(
     stats["iteration"] = int(stats.get("iteration", 0)) + 1
     state["compounding_stats"] = stats
 
-    if rejected_draft and storage is not None and rejected_draft.get("slide_keys"):
-        storage.delete_objects(list(rejected_draft["slide_keys"]))
+    if rejected_draft and storage is not None:
+        del_keys = list(rejected_draft.get("slide_keys") or []) + list(rejected_draft.get("bg_keys") or [])
+        if del_keys:
+            storage.delete_objects(del_keys)
     state["pending_drafts"] = [d for d in drafts if d.get("draft_id") != draft_id]
 
     if settings.telegram_bot_token and chat_id:
@@ -893,6 +910,204 @@ def _finalize_rejection_and_regenerate(
         "lesson": clean_reason,
         "replacement_draft_id": replacement["draft_id"],
     }
+
+
+def _handle_specific_rejection(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    draft: dict[str, Any],
+    reason_mode: str,
+    chat_id: str,
+) -> dict[str, Any]:
+    """
+    Handles the 4 specific rejection actions:
+      - ban_image: permanently bans source_ids, keeps same text, fetches a NEW image
+      - font: keeps SAME image (bg_urls) & text, changes font & re-renders fast
+      - text_mismatch: keeps SAME image (bg_urls), rewrites matching text & re-renders
+      - regen_all: permanently bans source_ids, fetches NEW image + NEW text
+    """
+    import requests as _req
+    from PIL import Image as _PILImage
+
+    draft_id = str(draft.get("draft_id", ""))
+    token = settings.telegram_bot_token
+
+    if reason_mode == "regen_all":
+        banned = list(state.get("banned_image_ids", []))
+        banned.extend(list(draft.get("source_ids") or []))
+        state["banned_image_ids"] = list(dict.fromkeys(banned))[-1000:]
+        return _finalize_rejection_and_regenerate(
+            settings=settings,
+            storage=storage,
+            state=state,
+            draft_id=draft_id,
+            reason_text="Regenerate completely new image and quote",
+            chat_id=chat_id,
+        )
+
+    run_id = uuid.uuid4().hex[:10]
+    work_dir = settings.temp_dir / run_id
+    headlines = list(draft.get("headlines") or [""])
+    vprompts = list(draft.get("visual_prompts") or [headlines[0]])
+    tags = list(draft.get("accent_tags") or ["MINDSET"] * len(headlines))
+
+    if reason_mode == "ban_image":
+        banned = list(state.get("banned_image_ids", []))
+        banned.extend(list(draft.get("source_ids") or []))
+        state["banned_image_ids"] = list(dict.fromkeys(banned))[-1000:]
+        sourced = source_visuals_for_slides(
+            prompts=[f"{h} | {vp}" for h, vp in zip(headlines, vprompts)],
+            settings=settings,
+            work_dir=work_dir / "raw",
+            used_ids=set(state.get("used_image_ids", [])),
+            allow_offline_fallback=True,
+            banned_ids=set(state["banned_image_ids"]),
+        )
+        graded_visuals = [
+            grade_image(
+                source=src.path,
+                luts_dir=settings.luts_dir,
+                lut_filename=settings.lut_filename,
+                desaturation_factor=settings.desaturation_factor,
+                vignette_strength=settings.vignette_strength,
+                grain_intensity=settings.grain_intensity,
+                output_path=work_dir / "graded" / f"graded_{i:02d}.png",
+                grain_seed=300 + i,
+                color_preset=str(draft.get("color_preset", "vivid_cinema")),
+            )
+            for i, src in enumerate(sourced, start=1)
+        ]
+        draft["source_ids"] = [s.source_id for s in sourced]
+        state["used_image_ids"] = (list(state.get("used_image_ids", [])) + draft["source_ids"])[-400:]
+    else:
+        # Reuse the SAME background image(s) without fetching any new image!
+        bg_urls = list(draft.get("bg_urls") or draft.get("slide_urls") or [])
+        graded_visuals = []
+        for i, bu in enumerate(bg_urls, start=1):
+            bp = work_dir / "graded" / f"bg_{i:02d}.png"
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            resp = _req.get(bu, timeout=15)
+            resp.raise_for_status()
+            bp.write_bytes(resp.content)
+            with _PILImage.open(bp) as im:
+                graded_visuals.append(GradedVisual(background=im.convert("RGB"), lut_used=None, background_path=bp))
+
+        if reason_mode == "font":
+            font_cycle = [
+                "storybook_caps",
+                "editorial_serif",
+                "bold_modern",
+                "poetic_italic",
+                "cinematic_display",
+                "minimal_mono",
+            ]
+            cur_font = str(draft.get("typography_style", "storybook_caps"))
+            draft["typography_style"] = (
+                font_cycle[(font_cycle.index(cur_font) + 1) % len(font_cycle)]
+                if cur_font in font_cycle
+                else "storybook_caps"
+            )
+        elif reason_mode == "text_mismatch":
+            lessons = list(state.get("rejection_lessons", []))
+            lessons.append(
+                {
+                    "reason": "Previous text mismatched the image used; write text that fits this exact scene/mood",
+                    "topic_title": draft.get("topic_title", ""),
+                    "typography_style": draft.get("typography_style", ""),
+                    "color_preset": draft.get("color_preset", ""),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            state["rejection_lessons"] = lessons[-60:]
+            if settings.gemini_api_key:
+                trends = collect_daily_trends(settings=settings, state=state, allow_network=False)
+                pkg = plan_post(
+                    settings=settings,
+                    trends=trends,
+                    brief=build_default_brief(settings.niche_name),
+                    preferred_post_type=str(draft.get("post_type", "single")),  # type: ignore[arg-type]
+                    theme=f"Keep the exact visual scene ({vprompts[0]}), rewrite a sharper quote that matches it.",
+                    recent_headlines=state.get("recent_headlines", []),
+                    rejection_lessons=[l["reason"] for l in lessons[-8:]],
+                    forced_style=(
+                        str(draft.get("typography_style", "storybook_caps")),
+                        str(draft.get("color_preset", "vivid_cinema")),
+                        str(draft.get("text_position", "upper_center")),
+                    ),
+                )
+                headlines = [s.headline for s in pkg.slides[: len(graded_visuals)]]
+                vprompts = [s.visual_prompt for s in pkg.slides[: len(graded_visuals)]]
+                tags = [s.accent_tag for s in pkg.slides[: len(graded_visuals)]]
+                draft["headlines"] = headlines
+                draft["visual_prompts"] = vprompts
+                draft["accent_tags"] = tags
+                draft["caption"] = pkg.formatted_caption()
+
+    slides = [
+        SlideContent(headline=h, body="", accent_tag=t, visual_prompt=vp)
+        for h, t, vp in zip(headlines, tags, vprompts)
+    ]
+    temp_pkg = PostPackage(
+        topic_title=str(draft.get("topic_title", "Refined Post")),
+        post_type=str(draft.get("post_type", "single")),  # type: ignore[arg-type]
+        slides=slides,
+        caption=str(draft.get("caption", "Refined draft for your feed.")).ljust(20),
+        hashtags=["#gaming", "#mindset", "#quotes", "#aesthetic", "#cinema"],
+        typography_style=str(draft.get("typography_style", "storybook_caps")),  # type: ignore[arg-type]
+        color_preset=str(draft.get("color_preset", "vivid_cinema")),  # type: ignore[arg-type]
+        text_position=str(draft.get("text_position", "upper_center")),  # type: ignore[arg-type]
+    )
+    rendered_slides = render_post_slides(
+        package=temp_pkg,
+        graded_visuals=graded_visuals,
+        settings=settings,
+        output_dir=work_dir / "slides",
+    )
+
+    if storage is not None:
+        old_slide_keys = list(draft.get("slide_keys") or [])
+        new_slide_keys: list[str] = []
+        new_slide_urls: list[str] = []
+        for sp in rendered_slides:
+            sk, su = storage.upload_slide(sp, run_id=f"draft_{draft_id}_{run_id[:4]}")
+            new_slide_keys.append(sk)
+            new_slide_urls.append(su)
+        draft["slide_keys"] = new_slide_keys
+        draft["slide_urls"] = new_slide_urls
+        if old_slide_keys:
+            storage.delete_objects(old_slide_keys)
+        if reason_mode == "ban_image":
+            old_bg = list(draft.get("bg_keys") or [])
+            new_bg_keys, new_bg_urls = [], []
+            for gv in graded_visuals:
+                if gv.background_path and gv.background_path.exists():
+                    bk, bu = storage.upload_slide(gv.background_path, run_id=f"bg_{draft_id}_{run_id[:4]}")
+                    new_bg_keys.append(bk)
+                    new_bg_urls.append(bu)
+            draft["bg_keys"] = new_bg_keys
+            draft["bg_urls"] = new_bg_urls
+            if old_bg:
+                storage.delete_objects(old_bg)
+
+    draft["status"] = "pending_approval"
+    if token and chat_id:
+        _cleanup_ephemeral(token, chat_id, state)
+        sent = send_draft_for_approval(
+            token=token,
+            chat_id=chat_id,
+            draft=draft,
+            label=f"Fixed ({reason_mode.replace('_', ' ')})",
+        )
+        if isinstance(sent, tuple):
+            draft["telegram_message_id"] = sent[0]
+            draft["telegram_message_ids"] = sent[1]
+        else:
+            draft["telegram_message_id"] = sent
+            draft["telegram_message_ids"] = [sent]
+    if storage is not None:
+        storage.save_state(state)
+    return {"ok": True, "status": f"fixed_{reason_mode}", "draft_id": draft_id}
 
 
 @app.post("/api/telegram")
@@ -1039,6 +1254,29 @@ async def telegram_webhook(
                         )
                 return {"ok": True, "status": "awaiting_slide_fix", "draft_id": real_draft_id, "slide_num": slide_num}
 
+            if action == "rejwhy":
+                if ":" not in draft_id:
+                    return {"ok": True, "status": "invalid_rejwhy"}
+                real_id, reason_mode = draft_id.split(":", 1)
+                real_target = next((d for d in drafts if d.get("draft_id") == real_id), None)
+                if real_target is None:
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Draft no longer in queue.")
+                    return {"ok": True, "status": "draft_not_found"}
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, f"Applying {reason_mode.replace('_', ' ')}...")
+                    if chat_id and msg_id:
+                        delete_messages(token, chat_id, [int(msg_id)])
+                return _handle_specific_rejection(
+                    settings=settings,
+                    storage=storage,
+                    state=state,
+                    draft=real_target,
+                    reason_mode=reason_mode,
+                    chat_id=chat_id,
+                )
+
             target = next((d for d in drafts if d.get("draft_id") == draft_id), None)
 
             if target is None:
@@ -1109,7 +1347,7 @@ async def telegram_webhook(
                 state["awaiting_rejection_draft_id"] = draft_id
                 if token and chat_id:
                     if cq_id:
-                        answer_callback_query(token, cq_id, "Removed preview — reason optional.")
+                        answer_callback_query(token, cq_id, "Pick what was wrong.")
                     to_clean = list(target.get("telegram_message_ids") or [])
                     if msg_id:
                         to_clean.append(int(msg_id))
@@ -1117,18 +1355,21 @@ async def telegram_webhook(
                     prompt_res = send_message(
                         token,
                         chat_id,
-                        f"❌ Rejected `{draft_id}` (preview removed).\n\n"
-                        "Optional: reply with what to fix (e.g. image, font, quote) "
-                        "OR tap below to skip reason & regenerate immediately:",
+                        f"❌ Rejected `{draft_id}` — what was the problem?",
                         reply_markup={
                             "inline_keyboard": [
-                                [{"text": "⏭️ Skip Reason (Regenerate Now)", "callback_data": f"skipreason:{draft_id}"}]
+                                [
+                                    {"text": "🚫 Ban Image & Swap", "callback_data": f"rejwhy:{draft_id}:ban_image"},
+                                    {"text": "🔤 Fix Font", "callback_data": f"rejwhy:{draft_id}:font"},
+                                ],
+                                [
+                                    {"text": "✍️ Text Mismatch", "callback_data": f"rejwhy:{draft_id}:text_mismatch"},
+                                    {"text": "🔄 Regenerate All New", "callback_data": f"rejwhy:{draft_id}:regen_all"},
+                                ],
                             ]
                         },
                     )
-                    prompt_mid = (prompt_res.get("result") or {}).get("message_id")
-                    if prompt_mid:
-                        state["cleanup_message_ids"] = [int(prompt_mid)]
+                    _track_ephemeral(state, prompt_res)
                 if storage is not None:
                     storage.save_state(state)
                 return {"ok": True, "status": "awaiting_rejection_reason", "draft_id": draft_id}

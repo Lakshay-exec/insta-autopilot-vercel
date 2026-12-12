@@ -250,8 +250,9 @@ def critique_and_refine_post(
             crit = _CritiqueResult.model_validate_json(resp.text)
             logger.info("Self-critique pass %d/%d score=%d/10", step, passes, crit.score)
             if crit.improved_package is not None:
-                # Preserve user/format lock
+                # Preserve user/format lock and default font lock
                 crit.improved_package.post_type = current.post_type
+                crit.improved_package.typography_style = current.typography_style
                 current = crit.improved_package
             if crit.score >= 10 and not crit.flaws:
                 break
@@ -376,7 +377,7 @@ def plan_post(
 
     client = genai.Client(api_key=settings.gemini_api_key)
     candidate_models = list(
-        dict.fromkeys([settings.gemini_model, "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"])
+        dict.fromkeys(["gemini-3.5-flash", "gemini-3.5-flash-lite", settings.gemini_model])
     )
     last_exc: Exception | None = None
     for model_name in candidate_models:
@@ -392,6 +393,13 @@ def plan_post(
                     ),
                 )
                 pkg = PostPackage.model_validate_json(response.text)
+                if forced_style:
+                    pkg.typography_style = forced_style[0]  # type: ignore[assignment]
+                    pkg.color_preset = forced_style[1]  # type: ignore[assignment]
+                    pkg.text_position = forced_style[2]  # type: ignore[assignment]
+                else:
+                    # Keep the user's locked default font (Dg1wVxEm-Il / storybook_caps)
+                    pkg.typography_style = "storybook_caps"
                 if quality_passes > 1:
                     pkg = critique_and_refine_post(
                         client=client,
@@ -399,10 +407,6 @@ def plan_post(
                         niche_name=active_niche,
                         max_passes=quality_passes,
                     )
-                if forced_style:
-                    pkg.typography_style = forced_style[0]  # type: ignore[assignment]
-                    pkg.color_preset = forced_style[1]  # type: ignore[assignment]
-                    pkg.text_position = forced_style[2]  # type: ignore[assignment]
                 return pkg
             except Exception as exc:
                 last_exc = exc
