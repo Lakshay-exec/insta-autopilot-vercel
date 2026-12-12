@@ -156,6 +156,29 @@ def slide_picker_keyboard(draft_id: str, slide_count: int) -> dict[str, Any]:
     return {"inline_keyboard": rows}
 
 
+def setup_menu_keyboard(bot_settings: dict[str, Any]) -> dict[str, Any]:
+    """Interactive in-bot configuration panel for new open-source users."""
+    fmt = str(bot_settings.get("post_format", "single")).upper()
+    freq = int(bot_settings.get("posts_per_day", 1))
+    q_passes = int(bot_settings.get("quality_passes", 10))
+    return {
+        "inline_keyboard": [
+            [
+                {"text": f"🖼️ Format: {fmt}", "callback_data": "setup:cycle_format"},
+                {"text": f"📅 {freq} Post/Day", "callback_data": "setup:cycle_freq"},
+            ],
+            [
+                {"text": f"🧠 AI Polish: {q_passes}x", "callback_data": "setup:cycle_quality"},
+                {"text": "🎯 Edit Niche", "callback_data": "setup:niche"},
+            ],
+            [
+                {"text": "🔑 Set IG Token & ID", "callback_data": "setup:ig"},
+                {"text": "✅ Done", "callback_data": "setup:done"},
+            ],
+        ]
+    }
+
+
 def _format_draft_summary(draft: dict[str, Any], label: str = "") -> str:
     header = f"📸 {label}\n" if label else ""
     sched = draft.get("scheduled_date") or "Sample"

@@ -45,6 +45,15 @@ def default_state() -> dict[str, Any]:
         "rejection_lessons": [],
         "winning_patterns": [],
         "compounding_stats": {"approved_count": 0, "rejected_count": 0, "iteration": 0},
+        "bot_settings": {
+            "niche": "Cinematic PC & console game quotes (Valorant, Elden Ring, Cyberpunk 2077, RDR2, Ghost of Tsushima) blending game atmosphere with sharp real-life mindset",
+            "post_format": "single",
+            "posts_per_day": 1,
+            "quality_passes": 10,
+            "setup_step": "",
+            "ig_user_id": "",
+            "ig_username": "",
+        },
     }
 
 

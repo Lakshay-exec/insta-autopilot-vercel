@@ -39,9 +39,11 @@ from src.telegram_bot import (  # noqa: E402
     answer_callback_query,
     delete_messages,
     edit_message_reply_markup,
+    edit_message_text,
     main_menu_keyboard,
     send_draft_for_approval,
     send_message,
+    setup_menu_keyboard,
     slide_picker_keyboard,
 )
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
@@ -82,6 +84,23 @@ def _cooldown_active(state: dict[str, Any], min_interval_hours: float, force: bo
         return elapsed_h < min_interval_hours
     except ValueError:
         return False
+
+
+def _apply_bot_settings(settings: Settings, state: dict[str, Any]) -> Settings:
+    """Merges in-bot user configuration (niche, IG creds) into runtime Settings."""
+    bot_cfg = state.get("bot_settings") or {}
+    updates: dict[str, Any] = {}
+    if bot_cfg.get("niche"):
+        updates["niche_name"] = str(bot_cfg["niche"]).strip()
+    if bot_cfg.get("ig_user_id") and not settings.ig_user_id:
+        updates["ig_user_id"] = str(bot_cfg["ig_user_id"]).strip()
+    if bot_cfg.get("ig_username") and not settings.ig_username:
+        uname = str(bot_cfg["ig_username"]).strip().lstrip("@")
+        updates["ig_username"] = uname
+        updates["brand_handle"] = f"@{uname}"
+    if state.get("active_ig_token") and not settings.ig_access_token:
+        updates["ig_access_token"] = str(state["active_ig_token"]).strip()
+    return settings.model_copy(update=updates) if updates else settings
 
 
 def _slot_theme(slot: int | None, theme: str | None) -> str | None:
@@ -139,19 +158,28 @@ def _build_post_artifacts(
         if item.get("reason")
     ]
 
+    bot_cfg = state.get("bot_settings") or {}
+    fmt_pref = str(bot_cfg.get("post_format", "")).strip().lower()
+    effective_type = post_type
+    if effective_type is None and fmt_pref in {"single", "carousel"}:
+        effective_type = fmt_pref  # type: ignore[assignment]
+    q_passes = int(bot_cfg.get("quality_passes", 1)) if settings.gemini_api_key else 1
+
     package: PostPackage
     if settings.gemini_api_key:
         package = plan_post(
             settings=settings,
             trends=trends,
             brief=brief,
-            preferred_post_type=post_type,
+            preferred_post_type=effective_type,
             theme=resolved_theme,
             recent_headlines=state.get("recent_headlines", []),
             rejection_lessons=lesson_texts or None,
             forced_style=forced_style,
             winning_patterns=state.get("winning_patterns") or None,
             compounding_stats=state.get("compounding_stats") or None,
+            niche_override=str(bot_cfg.get("niche") or "") or None,
+            quality_passes=q_passes,
         )
     elif dry_run:
         package = build_offline_sample_package(
@@ -488,11 +516,20 @@ def execute_autopost(
     mode: str | None = None,
 ) -> dict[str, Any]:
     """Runs the full research -> insights -> grade -> Pillow render -> R2 -> Graph API flow."""
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    settings = _apply_bot_settings(settings, state)
+
     if not dry_run:
         settings.validate_live_requirements()
 
-    storage = create_storage(settings)
-    state = storage.load_state() if storage is not None else default_state()
+    bot_cfg = state.get("bot_settings") or {}
+    posts_per_day = int(bot_cfg.get("posts_per_day", 4))
+    if not dry_run and not force:
+        if posts_per_day <= 1 and slot in (2, 3, 4):
+            return {"status": "skipped_daily_limit", "slot": slot, "posts_per_day": posts_per_day}
+        if posts_per_day == 2 and slot in (2, 4):
+            return {"status": "skipped_daily_limit", "slot": slot, "posts_per_day": posts_per_day}
 
     if not dry_run and _cooldown_active(state, settings.min_post_interval_hours, force=force):
         return {"status": "skipped_cooldown", "slot": slot}
@@ -894,6 +931,85 @@ async def telegram_webhook(
 
         if ":" in data:
             action, draft_id = data.split(":", 1)
+            if action == "setup":
+                bot_cfg = dict(state.get("bot_settings") or {})
+                if draft_id == "cycle_format":
+                    order = ["single", "carousel", "mix"]
+                    cur = str(bot_cfg.get("post_format", "single"))
+                    bot_cfg["post_format"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "single"
+                elif draft_id == "cycle_freq":
+                    order_f = [1, 2, 4]
+                    cur_f = int(bot_cfg.get("posts_per_day", 1))
+                    bot_cfg["posts_per_day"] = order_f[(order_f.index(cur_f) + 1) % len(order_f)] if cur_f in order_f else 1
+                elif draft_id == "cycle_quality":
+                    order_q = [10, 5, 1]
+                    cur_q = int(bot_cfg.get("quality_passes", 10))
+                    bot_cfg["quality_passes"] = order_q[(order_q.index(cur_q) + 1) % len(order_q)] if cur_q in order_q else 10
+                elif draft_id == "niche":
+                    bot_cfg["setup_step"] = "awaiting_niche"
+                    state["bot_settings"] = bot_cfg
+                    if storage is not None:
+                        storage.save_state(state)
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Send your niche description.")
+                    if token and chat_id:
+                        r_n = send_message(
+                            token,
+                            chat_id,
+                            "🎯 Reply with your niche & vibe (e.g. 'Cinematic Valorant & Elden Ring quotes about mindset'):",
+                        )
+                        _track_ephemeral(state, r_n)
+                        if storage is not None:
+                            storage.save_state(state)
+                    return {"ok": True, "status": "awaiting_niche"}
+                elif draft_id == "ig":
+                    bot_cfg["setup_step"] = "awaiting_ig"
+                    state["bot_settings"] = bot_cfg
+                    if storage is not None:
+                        storage.save_state(state)
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Send IG credentials.")
+                    if token and chat_id:
+                        r_ig = send_message(
+                            token,
+                            chat_id,
+                            "🔑 Reply in this format:\n`IG_USER_ID|IG_ACCESS_TOKEN|@username`",
+                        )
+                        _track_ephemeral(state, r_ig)
+                        if storage is not None:
+                            storage.save_state(state)
+                    return {"ok": True, "status": "awaiting_ig"}
+                elif draft_id == "done":
+                    bot_cfg["setup_step"] = ""
+                    state["bot_settings"] = bot_cfg
+                    if token and chat_id:
+                        if cq_id:
+                            answer_callback_query(token, cq_id, "✅ Settings saved!")
+                        _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(msg_id)] if msg_id else None)
+                    if storage is not None:
+                        storage.save_state(state)
+                    return {"ok": True, "status": "setup_done"}
+
+                state["bot_settings"] = bot_cfg
+                if storage is not None:
+                    storage.save_state(state)
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, "Updated!")
+                    if chat_id and msg_id:
+                        edit_message_text(
+                            token,
+                            chat_id,
+                            int(msg_id),
+                            f"⚙️ **Bot Setup** ({settings.brand_handle})\n"
+                            f"• Niche: {str(bot_cfg.get('niche', settings.niche_name))[:120]}\n"
+                            f"• Format: {str(bot_cfg.get('post_format', 'single')).upper()}\n"
+                            f"• Frequency: {bot_cfg.get('posts_per_day', 1)} post/day\n"
+                            f"• AI Critique Passes: {bot_cfg.get('quality_passes', 10)}x",
+                            reply_markup=setup_menu_keyboard(bot_cfg),
+                        )
+                return {"ok": True, "status": "setup_updated"}
+
             drafts = list(state.get("pending_drafts", []))
             if action == "pickslide":
                 if ":" not in draft_id:
@@ -1088,6 +1204,65 @@ async def telegram_webhook(
             state["telegram_chat_id"] = chat_id
             if storage is not None:
                 storage.save_state(state)
+
+        settings = _apply_bot_settings(settings, state)
+        bot_cfg = dict(state.get("bot_settings") or {})
+
+        # Handle /setup command & in-bot setup wizard steps
+        if text == "/setup":
+            if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
+                r_set = send_message(
+                    token,
+                    chat_id,
+                    f"⚙️ **Bot Setup** ({settings.brand_handle})\n"
+                    f"• Niche: {str(bot_cfg.get('niche', settings.niche_name))[:120]}\n"
+                    f"• Format: {str(bot_cfg.get('post_format', 'single')).upper()}\n"
+                    f"• Frequency: {bot_cfg.get('posts_per_day', 1)} post/day\n"
+                    f"• AI Critique Passes: {bot_cfg.get('quality_passes', 10)}x",
+                    reply_markup=setup_menu_keyboard(bot_cfg),
+                )
+                _track_ephemeral(state, r_set)
+                if storage is not None:
+                    storage.save_state(state)
+            return {"ok": True, "status": "setup_menu"}
+
+        if bot_cfg.get("setup_step") == "awaiting_niche" and text:
+            bot_cfg["niche"] = text
+            bot_cfg["setup_step"] = ""
+            state["bot_settings"] = bot_cfg
+            if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
+                r_ok = send_message(
+                    token,
+                    chat_id,
+                    f"✅ Niche updated! Tap below to adjust more or close:",
+                    reply_markup=setup_menu_keyboard(bot_cfg),
+                )
+                _track_ephemeral(state, r_ok)
+            if storage is not None:
+                storage.save_state(state)
+            return {"ok": True, "status": "niche_updated"}
+
+        if bot_cfg.get("setup_step") == "awaiting_ig" and text:
+            parts_ig = [p.strip() for p in text.split("|")]
+            if len(parts_ig) >= 2:
+                bot_cfg["ig_user_id"] = parts_ig[0]
+                state["active_ig_token"] = parts_ig[1]
+                if len(parts_ig) >= 3:
+                    bot_cfg["ig_username"] = parts_ig[2].lstrip("@")
+                bot_cfg["setup_step"] = ""
+                state["bot_settings"] = bot_cfg
+                msg_ig = "✅ Instagram credentials saved securely in your private state!"
+            else:
+                msg_ig = "⚠️ Format must be: `IG_USER_ID|IG_ACCESS_TOKEN|@username`"
+            if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
+                r_ig2 = send_message(token, chat_id, msg_ig, reply_markup=setup_menu_keyboard(bot_cfg))
+                _track_ephemeral(state, r_ig2)
+            if storage is not None:
+                storage.save_state(state)
+            return {"ok": True, "status": "ig_updated"}
 
         # Box 1: Start Generating New
         if text in {"✨ Generate New", "/generate"}:

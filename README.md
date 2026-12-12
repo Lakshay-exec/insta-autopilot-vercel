@@ -10,6 +10,33 @@ Open-source, serverless Python + FastAPI automation system built to deploy nativ
 
 ---
 
+## Quickstart for New Users (3 Steps -> Configure Everything in Telegram)
+
+1. **Fork & Deploy to Vercel:** Import this repo into Vercel and enable **Vercel Blob** (`BLOB_READ_WRITE_TOKEN`) — zero credit card required.
+2. **Add Minimal Vercel Env Vars:**
+   - `GEMINI_API_KEY` — gives your bot its creative brain (10-pass self-critique + Vision image selector + auto-rotation)
+   - `TELEGRAM_BOT_TOKEN` — create a bot via `@BotFather` in Telegram
+   - `TELEGRAM_ACCESS_PASSKEY` — your private one-time passkey so only you control the bot
+   - `REQUIRE_TELEGRAM_APPROVAL=true` — enables 24-hour pre-publish approval & rejection learning
+   - `CRON_SECRET` — random secret protecting Vercel Cron endpoints
+3. **Register Your Telegram Webhook & Run `/setup`:**
+   - Call Telegram `setWebhook` once pointing to `https://<your-vercel-app>.vercel.app/api/telegram`.
+   - Open your bot in Telegram and send `/start <YOUR_PASSKEY>` (remembered permanently after the first time!).
+   - Send `/setup` to configure **everything else inside Telegram**:
+     - **Niche & Vibe** (e.g. cinematic game quotes, mindset, custom topics)
+     - **Post Format** (`SINGLE`, `CAROUSEL`, or `MIX`)
+     - **Daily Frequency** (`1`, `2`, or `4` posts/day)
+     - **AI Quality Passes** (`10x` iterative Gemini self-critique, `5x`, or `1x`)
+     - **Instagram Credentials** (`IG_USER_ID|IG_ACCESS_TOKEN|@username`, or set via Vercel env)
+
+### Telegram Bot Controls
+- **`✨ Generate New`** — Generates a fresh post using your 10x AI critique + compounding learning playbook and sends it for approval.
+- **`📅 Scheduled Posts`** — Shows full image/carousel previews for every approved & pending post in your queue.
+- **`🎯 Fix Carousel Slide`** — Point out one specific slide in a carousel, share what to fix, and regenerate only that slide.
+- **`✅ Approve` / `❌ Reject`** — Approved posts publish automatically on schedule; rejected posts ask for an optional reason (or tap `⏭️ Skip Reason`), compound your feedback into future generations, and auto-clean finished messages from chat.
+
+---
+
 ## Repository Structure
 
 ```text

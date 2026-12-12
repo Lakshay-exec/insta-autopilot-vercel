@@ -206,6 +206,61 @@ def build_offline_sample_package(
     )
 
 
+class _CritiqueResult(BaseModel):
+    score: int = Field(ge=1, le=10)
+    flaws: list[str] = Field(default_factory=list)
+    improved_package: PostPackage | None = None
+
+
+def critique_and_refine_post(
+    client: genai.Client,
+    package: PostPackage,
+    niche_name: str,
+    max_passes: int = 10,
+) -> PostPackage:
+    """
+    Runs up to `max_passes` iterative Gemini self-critique passes on a single post
+    (Quality > Quantity) until it hits 10/10 on game-quote alignment, originality,
+    and strict cinematic visual_prompt quality.
+    """
+    current = package
+    passes = max(0, min(int(max_passes) - 1, 9))
+    for step in range(1, passes + 1):
+        critique_prompt = (
+            f"You are an elite creative director doing Quality Pass {step}/{passes} for niche: {niche_name}.\n"
+            f"Critique this draft JSON harshly:\n{current.model_dump_json(indent=2)}\n\n"
+            "Check EVERY flaw:\n"
+            "1. QUOTE-TO-GAME CONNECTION: Is the quote genuinely tied to the chosen game/scene's emotional atmosphere "
+            "(NOT a generic detached motivational quote, and NOT a gameplay lecture)?\n"
+            "2. PUNCH & ORIGINALITY: Zero clichés, 7-14 words max per slide, hits emotionally like something people share to Stories.\n"
+            "3. CINEMATIC VISUAL PROMPT (NO FAN ART): Does visual_prompt demand official AAA 3D cinematic key art / photorealistic atmosphere "
+            "(explicitly NO anime sketches, NO 2D fan art, NO cartoons)?\n"
+            "If score < 10, return improved_package fixing ALL flaws. If already 10/10, return score=10 and improved_package=null."
+        )
+        try:
+            resp = client.models.generate_content(
+                model="gemini-3.5-flash",
+                contents=critique_prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=_CritiqueResult,
+                    temperature=0.45,
+                ),
+            )
+            crit = _CritiqueResult.model_validate_json(resp.text)
+            logger.info("Self-critique pass %d/%d score=%d/10", step, passes, crit.score)
+            if crit.improved_package is not None:
+                # Preserve user/format lock
+                crit.improved_package.post_type = current.post_type
+                current = crit.improved_package
+            if crit.score >= 10 and not crit.flaws:
+                break
+        except Exception as exc:
+            logger.debug("Self-critique pass %d skipped (%s).", step, exc)
+            break
+    return current
+
+
 def plan_post(
     settings: Settings,
     trends: list[TrendItem],
@@ -217,6 +272,8 @@ def plan_post(
     forced_style: tuple[str, str, str] | None = None,
     winning_patterns: list[dict] | None = None,
     compounding_stats: dict | None = None,
+    niche_override: str | None = None,
+    quality_passes: int = 1,
 ) -> PostPackage:
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY is required for Gemini content planning.")
@@ -280,9 +337,10 @@ def plan_post(
             f"- REQUIRED STYLE OVERRIDE: typography_style='{t_style}', "
             f"color_preset='{c_preset}', text_position='{t_pos}'.\n"
         )
+    active_niche = niche_override or settings.niche_name
     prompt = (
         f"You are creating an Instagram feed post (static photo or carousel ONLY—never a Reel) "
-        f"for the niche: {settings.niche_name}.\n"
+        f"for the niche: {active_niche}.\n"
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"{mistake_note}"
@@ -334,6 +392,13 @@ def plan_post(
                     ),
                 )
                 pkg = PostPackage.model_validate_json(response.text)
+                if quality_passes > 1:
+                    pkg = critique_and_refine_post(
+                        client=client,
+                        package=pkg,
+                        niche_name=active_niche,
+                        max_passes=quality_passes,
+                    )
                 if forced_style:
                     pkg.typography_style = forced_style[0]  # type: ignore[assignment]
                     pkg.color_preset = forced_style[1]  # type: ignore[assignment]
