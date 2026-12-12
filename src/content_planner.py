@@ -215,6 +215,8 @@ def plan_post(
     recent_headlines: list[str] | None = None,
     rejection_lessons: list[str] | None = None,
     forced_style: tuple[str, str, str] | None = None,
+    winning_patterns: list[dict] | None = None,
+    compounding_stats: dict | None = None,
 ) -> PostPackage:
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY is required for Gemini content planning.")
@@ -238,7 +240,7 @@ def plan_post(
     theme_instruction = f"- Required Theme/Vibe for this post: {theme}\n" if theme else ""
     banned_block = ""
     if recent_headlines:
-        recent_sample = recent_headlines[-40:]
+        recent_sample = recent_headlines[-80:]
         banned_block = (
             "ALREADY POSTED HEADLINES (DO NOT repeat or rephrase any of these):\n"
             + json.dumps(recent_sample, indent=2)
@@ -254,7 +256,21 @@ def plan_post(
     if rejection_lessons:
         lessons_block = (
             "USER REJECTION FEEDBACK (STRICTLY AVOID REPEATING THESE MISTAKES):\n"
-            + json.dumps(rejection_lessons[-12:], indent=2)
+            + json.dumps(rejection_lessons[-25:], indent=2)
+            + "\n\n"
+        )
+    compounding_block = ""
+    if winning_patterns or compounding_stats:
+        stats = compounding_stats or {}
+        app_c = int(stats.get("approved_count", 0))
+        rej_c = int(stats.get("rejected_count", 0))
+        iters = int(stats.get("iteration", app_c + rej_c))
+        rate = round((app_c / max(app_c + rej_c, 1)) * 100, 1)
+        compounding_block = (
+            f"COMPOUNDING LEARNING PLAYBOOK (Iteration #{iters + 1}, Approval Rate: {rate}%):\n"
+            "Study the user's APPROVED winning examples below and compound their voice, rhythm, "
+            "emotional punch, and aesthetic while eliminating every rejected pattern:\n"
+            + json.dumps((winning_patterns or [])[-12:], indent=2)
             + "\n\n"
         )
     style_override = ""
@@ -270,6 +286,7 @@ def plan_post(
         f"Brand Persona: {settings.brand_persona}\n\n"
         f"Performance Brief:\n{brief_json}\n\n"
         f"{mistake_note}"
+        f"{compounding_block}"
         f"{lessons_block}"
         f"Candidate Topics:\n{json.dumps(trend_payload, indent=2)}\n\n"
         f"{banned_block}"

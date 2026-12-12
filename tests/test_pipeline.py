@@ -479,3 +479,13 @@ def test_telegram_three_boxes_and_carousel_slide_picker(monkeypatch: pytest.Monk
     assert r_fix.status_code == 200
     assert r_fix.json()["status"] == "slide_regenerated"
     assert r_fix.json()["slide_num"] == 2
+
+    # Test optional skipreason callback + compounding stats
+    r_skip = client.post(
+        "/api/telegram",
+        json={"callback_query": {"id": "cq3", "data": "skipreason:c777", "message": {"chat": {"id": 999}, "message_id": 12}}},
+    )
+    assert r_skip.status_code == 200
+    assert r_skip.json()["status"] == "regenerated"
+    assert mem_state["compounding_stats"]["rejected_count"] >= 1
+    assert mem_state["compounding_stats"]["iteration"] >= 1

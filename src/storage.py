@@ -39,7 +39,10 @@ def default_state() -> dict[str, Any]:
         "telegram_chat_id": "",
         "pending_drafts": [],
         "awaiting_rejection_draft_id": "",
+        "awaiting_slide_fix": {},
         "rejection_lessons": [],
+        "winning_patterns": [],
+        "compounding_stats": {"approved_count": 0, "rejected_count": 0, "iteration": 0},
     }
 
 
@@ -47,15 +50,17 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
     sanitized = dict(state)
     for key in ("seen_urls", "recent_topics", "recent_headlines", "used_image_ids", "replied_comment_ids"):
         if isinstance(sanitized.get(key), list):
-            sanitized[key] = sanitized[key][-300:]
+            sanitized[key] = sanitized[key][-400:]
     if isinstance(sanitized.get("seen_topic_hashes"), list):
-        sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-600:]
+        sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-800:]
     if isinstance(sanitized.get("published_posts"), list):
-        sanitized["published_posts"] = sanitized["published_posts"][-100:]
+        sanitized["published_posts"] = sanitized["published_posts"][-150:]
     if isinstance(sanitized.get("pending_drafts"), list):
-        sanitized["pending_drafts"] = sanitized["pending_drafts"][-40:]
+        sanitized["pending_drafts"] = sanitized["pending_drafts"][-60:]
     if isinstance(sanitized.get("rejection_lessons"), list):
-        sanitized["rejection_lessons"] = sanitized["rejection_lessons"][-25:]
+        sanitized["rejection_lessons"] = sanitized["rejection_lessons"][-60:]
+    if isinstance(sanitized.get("winning_patterns"), list):
+        sanitized["winning_patterns"] = sanitized["winning_patterns"][-50:]
     return sanitized
 
 

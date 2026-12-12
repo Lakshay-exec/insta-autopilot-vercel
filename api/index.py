@@ -149,6 +149,8 @@ def _build_post_artifacts(
             recent_headlines=state.get("recent_headlines", []),
             rejection_lessons=lesson_texts or None,
             forced_style=forced_style,
+            winning_patterns=state.get("winning_patterns") or None,
+            compounding_stats=state.get("compounding_stats") or None,
         )
     elif dry_run:
         package = build_offline_sample_package(
@@ -752,6 +754,71 @@ async def receive_webhook(
     return {"status": "EVENT_RECEIVED", "processed": results}
 
 
+def _finalize_rejection_and_regenerate(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    draft_id: str,
+    reason_text: str,
+    chat_id: str,
+) -> dict[str, Any]:
+    """Saves optional rejection feedback into compounding state, cleans up, and regenerates."""
+    drafts = list(state.get("pending_drafts", []))
+    rejected_draft = next((d for d in drafts if d.get("draft_id") == draft_id), None)
+    clean_reason = reason_text.strip()
+    if not clean_reason or clean_reason.lower() in {"skip", "/skip"}:
+        clean_reason = "Avoid repeating this post's exact quote framing and image pairing."
+
+    lessons = list(state.get("rejection_lessons", []))
+    lessons.append(
+        {
+            "reason": clean_reason,
+            "topic_title": (rejected_draft or {}).get("topic_title", ""),
+            "typography_style": (rejected_draft or {}).get("typography_style", ""),
+            "color_preset": (rejected_draft or {}).get("color_preset", ""),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    state["rejection_lessons"] = lessons[-60:]
+    state["awaiting_rejection_draft_id"] = ""
+
+    stats = dict(state.get("compounding_stats") or {})
+    stats["rejected_count"] = int(stats.get("rejected_count", 0)) + 1
+    stats["iteration"] = int(stats.get("iteration", 0)) + 1
+    state["compounding_stats"] = stats
+
+    if rejected_draft and storage is not None and rejected_draft.get("slide_keys"):
+        storage.delete_objects(list(rejected_draft["slide_keys"]))
+    state["pending_drafts"] = [d for d in drafts if d.get("draft_id") != draft_id]
+    if storage is not None:
+        storage.save_state(state)
+
+    if settings.telegram_bot_token and chat_id:
+        send_message(
+            settings.telegram_bot_token,
+            chat_id,
+            f"🧠 Compounding Iteration #{stats['iteration']} — regenerating a sharper replacement post...",
+        )
+
+    replacement = create_and_send_draft(
+        settings=settings,
+        storage=storage,
+        state=state,
+        slot=(rejected_draft or {}).get("slot", 1),
+        scheduled_date=(rejected_draft or {}).get(
+            "scheduled_date",
+            (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat(),
+        ),
+        label=f"Replacement Draft (Iter #{stats['iteration']})",
+    )
+    return {
+        "ok": True,
+        "status": "regenerated",
+        "lesson": clean_reason,
+        "replacement_draft_id": replacement["draft_id"],
+    }
+
+
 @app.post("/api/telegram")
 async def telegram_webhook(
     request: Request,
@@ -840,6 +907,21 @@ async def telegram_webhook(
 
             if action == "approve":
                 target["status"] = "approved"
+                stats = dict(state.get("compounding_stats") or {})
+                stats["approved_count"] = int(stats.get("approved_count", 0)) + 1
+                stats["iteration"] = int(stats.get("iteration", 0)) + 1
+                state["compounding_stats"] = stats
+                winners = list(state.get("winning_patterns", []))
+                winners.append(
+                    {
+                        "post_type": target.get("post_type"),
+                        "typography_style": target.get("typography_style"),
+                        "color_preset": target.get("color_preset"),
+                        "text_position": target.get("text_position"),
+                        "headlines": (target.get("headlines") or [])[:2],
+                    }
+                )
+                state["winning_patterns"] = winners[-50:]
                 if storage is not None:
                     storage.save_state(state)
                 if token:
@@ -855,6 +937,21 @@ async def telegram_webhook(
                         )
                 return {"ok": True, "status": "approved", "draft_id": draft_id}
 
+            if action == "skipreason":
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, "Skipping reason — regenerating now!")
+                    if chat_id and msg_id:
+                        edit_message_reply_markup(token, chat_id, int(msg_id), reply_markup={"inline_keyboard": []})
+                return _finalize_rejection_and_regenerate(
+                    settings=settings,
+                    storage=storage,
+                    state=state,
+                    draft_id=draft_id,
+                    reason_text="skip",
+                    chat_id=chat_id,
+                )
+
             if action == "reject":
                 target["status"] = "awaiting_rejection_reason"
                 state["awaiting_rejection_draft_id"] = draft_id
@@ -862,7 +959,7 @@ async def telegram_webhook(
                     storage.save_state(state)
                 if token:
                     if cq_id:
-                        answer_callback_query(token, cq_id, "Tell me why you rejected it.")
+                        answer_callback_query(token, cq_id, "Reason is optional.")
                     if chat_id and msg_id:
                         edit_message_reply_markup(token, chat_id, int(msg_id), reply_markup={"inline_keyboard": []})
                     if chat_id:
@@ -870,10 +967,13 @@ async def telegram_webhook(
                             token,
                             chat_id,
                             f"❌ Rejected `{draft_id}`.\n\n"
-                            "Why did you reject this post? Reply with what to fix "
-                            "(e.g. wrong vibe, text over face, bad quote, font, image) "
-                            "and I'll save that lesson and immediately generate a replacement.",
-                            reply_markup={"force_reply": True, "selective": True},
+                            "Optional: reply with what to fix (e.g. image, font, quote) "
+                            "OR tap below to skip reason & regenerate immediately:",
+                            reply_markup={
+                                "inline_keyboard": [
+                                    [{"text": "⏭️ Skip Reason (Regenerate Now)", "callback_data": f"skipreason:{draft_id}"}]
+                                ]
+                            },
                         )
                 return {"ok": True, "status": "awaiting_rejection_reason", "draft_id": draft_id}
 
@@ -1083,51 +1183,14 @@ async def telegram_webhook(
 
         awaiting_id = str(state.get("awaiting_rejection_draft_id") or "")
         if awaiting_id and text:
-            drafts = list(state.get("pending_drafts", []))
-            rejected_draft = next((d for d in drafts if d.get("draft_id") == awaiting_id), None)
-            lessons = list(state.get("rejection_lessons", []))
-            lessons.append(
-                {
-                    "reason": text,
-                    "topic_title": (rejected_draft or {}).get("topic_title", ""),
-                    "typography_style": (rejected_draft or {}).get("typography_style", ""),
-                    "color_preset": (rejected_draft or {}).get("color_preset", ""),
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            state["rejection_lessons"] = lessons[-25:]
-            state["awaiting_rejection_draft_id"] = ""
-
-            if rejected_draft and storage is not None and rejected_draft.get("slide_keys"):
-                storage.delete_objects(list(rejected_draft["slide_keys"]))
-            state["pending_drafts"] = [d for d in drafts if d.get("draft_id") != awaiting_id]
-            if storage is not None:
-                storage.save_state(state)
-
-            if token and chat_id:
-                send_message(
-                    token,
-                    chat_id,
-                    f"Got it — saved lesson: \"{text}\"\nGenerating a fresh replacement post now...",
-                )
-
-            replacement = create_and_send_draft(
+            return _finalize_rejection_and_regenerate(
                 settings=settings,
                 storage=storage,
                 state=state,
-                slot=(rejected_draft or {}).get("slot", 1),
-                scheduled_date=(rejected_draft or {}).get(
-                    "scheduled_date",
-                    (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat(),
-                ),
-                label="Replacement Draft (lesson applied)",
+                draft_id=awaiting_id,
+                reason_text=text,
+                chat_id=chat_id,
             )
-            return {
-                "ok": True,
-                "status": "regenerated",
-                "lesson": text,
-                "replacement_draft_id": replacement["draft_id"],
-            }
 
     return {"ok": True}
 
