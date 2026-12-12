@@ -117,19 +117,67 @@ def _measure_multiline_height(
     return total
 
 
-def _apply_readability_scrim(base: Image.Image, text_position: str) -> Image.Image:
+def _band_clutter_score(img: Image.Image, y0: float, y1: float) -> float:
+    """Estimates visual detail/edge clutter in a horizontal band (lower = cleaner negative space)."""
+    gray = np.asarray(img.convert("L"), dtype=np.float32) / 255.0
+    h = gray.shape[0]
+    band = gray[int(h * y0) : int(h * y1), 96 : TARGET_WIDTH - 96]
+    if band.size == 0:
+        return 0.0
+    gx = np.abs(np.diff(band, axis=1)).mean()
+    gy = np.abs(np.diff(band, axis=0)).mean()
+    return float(gx + gy)
+
+
+def _pick_clean_text_position(img: Image.Image, requested_pos: str) -> str:
+    """Shifts text out of busy face/subject zones into calmer negative space when needed."""
+    if requested_pos not in {"upper_center", "upper_left"}:
+        return requested_pos
+    upper_clutter = _band_clutter_score(img, 0.22, 0.44)
+    high_clutter = _band_clutter_score(img, 0.07, 0.24)
+    lower_clutter = _band_clutter_score(img, 0.68, 0.88)
+    # If the eye-level upper-middle band is significantly busier than top sky or lower third, move text
+    if upper_clutter > 0.055:
+        if high_clutter < upper_clutter * 0.72:
+            return "upper_high"
+        if lower_clutter < upper_clutter * 0.75:
+            return "lower_left"
+    return requested_pos
+
+
+def _sample_zone_luminance(img: Image.Image, text_position: str) -> tuple[float, float]:
+    """Returns (mean_luminance, std_dev) in the text placement zone."""
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+    h = arr.shape[0]
+    if text_position == "lower_left":
+        band = arr[int(h * 0.65) : int(h * 0.90), :, :]
+    elif text_position == "center_float":
+        band = arr[int(h * 0.35) : int(h * 0.65), :, :]
+    elif text_position == "upper_high":
+        band = arr[int(h * 0.07) : int(h * 0.26), :, :]
+    else:
+        band = arr[int(h * 0.18) : int(h * 0.45), :, :]
+    lum = 0.2126 * band[:, :, 0] + 0.7152 * band[:, :, 1] + 0.0722 * band[:, :, 2]
+    return float(lum.mean()), float(lum.std())
+
+
+def _apply_readability_scrim(base: Image.Image, text_position: str, dark_ink: bool) -> Image.Image:
     """
-    Adaptive cinematic scrim: softly darkens only the text region ('upper_*',
-    'lower_left', or 'center_float') so artwork shines in full vivid color.
+    Adaptive cinematic scrim:
+      - Clean bright sky (dark_ink=True): NO dark scrim.
+      - Dark/busy zone: gentle feathered scrim behind text so artwork stays vivid.
     """
+    if dark_ink:
+        return base.convert("RGBA")
+
     y = np.linspace(0.0, 1.0, TARGET_HEIGHT, dtype=np.float32)[:, None]
 
     if text_position == "lower_left":
-        alpha = np.interp(y, [0.0, 0.45, 0.65, 0.85, 1.0], [0.0, 10.0, 75.0, 145.0, 165.0])
+        alpha = np.interp(y, [0.0, 0.48, 0.68, 0.86, 1.0], [0.0, 8.0, 65.0, 130.0, 148.0])
     elif text_position == "center_float":
-        alpha = np.interp(y, [0.0, 0.25, 0.50, 0.75, 1.0], [35.0, 105.0, 135.0, 105.0, 35.0])
+        alpha = np.interp(y, [0.0, 0.25, 0.50, 0.75, 1.0], [28.0, 92.0, 118.0, 92.0, 28.0])
     else:
-        alpha = np.interp(y, [0.0, 0.24, 0.42, 0.58, 1.0], [125.0, 142.0, 82.0, 10.0, 0.0])
+        alpha = np.interp(y, [0.0, 0.22, 0.40, 0.56, 1.0], [110.0, 128.0, 72.0, 8.0, 0.0])
 
     scrim_rgba = np.zeros((TARGET_HEIGHT, TARGET_WIDTH, 4), dtype=np.uint8)
     scrim_rgba[:, :, 0] = 6
@@ -221,24 +269,38 @@ def _select_font_for_style(
     fonts_dir: Path,
     style: str,
     text_len: int,
+    dark_ink: bool = False,
 ) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, float, tuple[int, int, int, int]]:
     """Returns (font, line_height_ratio, text_color) tuned for each editorial mood."""
+    ink_white = (255, 255, 255, 255)
+    ink_cream = (245, 241, 232, 255)
+    ink_dark = (16, 18, 22, 255)
+
+    if style == "storybook_caps":
+        size = 46 if text_len > 70 else (52 if text_len > 45 else 56)
+        color = ink_dark if dark_ink else ink_cream
+        return _load_font(fonts_dir, "PatrickHand-Regular.ttf", size=size), 1.32, color
     if style == "editorial_serif":
         size = 64 if text_len > 70 else (72 if text_len > 45 else 78)
-        return _load_font(fonts_dir, "InstrumentSerif-Regular.ttf", size=size), 1.12, (249, 246, 240, 255)
+        color = ink_dark if dark_ink else ink_cream
+        return _load_font(fonts_dir, "InstrumentSerif-Regular.ttf", size=size), 1.12, color
     if style == "poetic_italic":
         size = 60 if text_len > 70 else (68 if text_len > 45 else 74)
-        return _load_font(fonts_dir, "CormorantGaramond-Italic.ttf", size=size, weight=600), 1.14, (248, 245, 238, 255)
+        color = ink_dark if dark_ink else ink_cream
+        return _load_font(fonts_dir, "CormorantGaramond-Italic.ttf", size=size, weight=600), 1.14, color
     if style == "cinematic_display":
         size = 50 if text_len > 70 else (56 if text_len > 45 else 62)
-        return _load_font(fonts_dir, "Cinzel.ttf", size=size, weight=700), 1.18, (255, 252, 244, 255)
+        color = ink_dark if dark_ink else (255, 252, 244, 255)
+        return _load_font(fonts_dir, "Cinzel.ttf", size=size, weight=700), 1.18, color
     if style == "minimal_mono":
-        size = 42 if text_len > 70 else (46 if text_len > 45 else 50)
-        return _load_font(fonts_dir, "JetBrainsMono.ttf", size=size, weight=500), 1.28, (242, 244, 248, 255)
+        size = 40 if text_len > 70 else (44 if text_len > 45 else 48)
+        color = ink_dark if dark_ink else (242, 244, 248, 255)
+        return _load_font(fonts_dir, "JetBrainsMono.ttf", size=size, weight=500), 1.28, color
 
-    # Default: bold_modern
-    size = 56 if text_len > 70 else (62 if text_len > 45 else 66)
-    return _load_font(fonts_dir, "PlusJakartaSans.ttf", size=size, weight=700), 1.16, (255, 255, 255, 255)
+    # Default: bold_modern (@quorazen-inspired geometric bold sans)
+    size = 56 if text_len > 70 else (62 if text_len > 45 else 68)
+    color = ink_dark if dark_ink else ink_white
+    return _load_font(fonts_dir, "PlusJakartaSans.ttf", size=size, weight=700), 1.12, color
 
 
 def render_slide_image(
@@ -252,7 +314,8 @@ def render_slide_image(
     text_position: str = "upper_center",
 ) -> Image.Image:
     """
-    Composites a minimalist 1080x1350 slide with mood-matched typography and adaptive scrims.
+    Composites a 1080x1350 slide with mood-matched typography, background luminance
+    inversion (dark ink on bright skies), and understated bottom watermark.
     """
     if post_type == "single":
         mode = "quote"
@@ -261,35 +324,42 @@ def render_slide_image(
     else:
         mode = "reading"
 
-    # Slide 1 uses requested text_position; reading slides keep consistent alignment if upper_center
     active_pos = text_position
     if mode == "reading" and text_position == "upper_center":
         active_pos = "upper_left"
+    active_pos = _pick_clean_text_position(visual.background, active_pos)
 
-    canvas = _apply_readability_scrim(visual.background, text_position=active_pos)
+    zone_lum, zone_std = _sample_zone_luminance(visual.background, active_pos)
+    # Only use dark ink on genuinely clean, low-clutter bright skies (not busy bright objects)
+    dark_ink = zone_lum > 0.66 and zone_std < 0.14
+
+    canvas = _apply_readability_scrim(visual.background, text_position=active_pos, dark_ink=dark_ink)
     ui_layer = Image.new("RGBA", (TARGET_WIDTH, TARGET_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ui_layer)
 
     margin_x = 112
     max_text_w = TARGET_WIDTH - (margin_x * 2)
     clean_headline = slide.headline.strip().replace("*", "")
-    if typography_style == "cinematic_display":
+    if typography_style in {"cinematic_display", "storybook_caps"}:
         clean_headline = clean_headline.upper()
 
     headline_font, line_ratio, text_color = _select_font_for_style(
-        settings.fonts_dir, typography_style, len(clean_headline)
+        settings.fonts_dir, typography_style, len(clean_headline), dark_ink=dark_ink
     )
     lines = wrap_text(draw, clean_headline, headline_font, max_text_w)
     block_h = _measure_multiline_height(draw, lines, headline_font, line_ratio)
 
     if active_pos == "lower_left":
-        top_y = max(760, TARGET_HEIGHT - 165 - block_h)
+        top_y = max(760, TARGET_HEIGHT - 175 - block_h)
         centered = False
     elif active_pos == "center_float":
         top_y = max(240, (TARGET_HEIGHT - block_h) // 2)
         centered = True
+    elif active_pos == "upper_high":
+        top_y = 140
+        centered = text_position == "upper_center"
     else:
-        top_y = max(260, min(420, int(TARGET_HEIGHT * 0.34) - block_h // 2))
+        top_y = max(250, min(420, int(TARGET_HEIGHT * 0.33) - block_h // 2))
         centered = active_pos == "upper_center"
 
     sample_bbox = draw.textbbox((0, 0), "Ag", font=headline_font)
@@ -303,9 +373,18 @@ def render_slide_image(
             lx = (TARGET_WIDTH - lw) // 2
         else:
             lx = margin_x
-        draw.text((lx, cy + 4), line, font=headline_font, fill=(0, 0, 0, 155))
+        if not dark_ink:
+            draw.text((lx, cy + 4), line, font=headline_font, fill=(0, 0, 0, 145))
         draw.text((lx, cy), line, font=headline_font, fill=text_color)
         cy += step
+
+    # Subtle bottom-center brand mark (like @quorazen / @myndsetmastery)
+    mark_font = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=17, weight=500)
+    mark_text = settings.brand_handle.lstrip("@")
+    mb = draw.textbbox((0, 0), mark_text, font=mark_font)
+    mw = mb[2] - mb[0]
+    mark_color = (20, 22, 26, 130) if dark_ink else (247, 245, 240, 125)
+    draw.text(((TARGET_WIDTH - mw) // 2, TARGET_HEIGHT - 96), mark_text, font=mark_font, fill=mark_color)
 
     return Image.alpha_composite(canvas, ui_layer).convert("RGB")
 

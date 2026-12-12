@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 from pillow_lut import load_cube_file
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,10 @@ def smart_crop_resize(
         cropped = transposed.crop((0, top, src_w, top + new_h))
 
     if cropped.size != (target_w, target_h):
+        # Multi-step upscale + crisp unsharp mask when enlarging smaller portrait pins
+        if cropped.width < target_w or cropped.height < target_h:
+            upscaled = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            return upscaled.filter(ImageFilter.UnsharpMask(radius=1.3, percent=85, threshold=3))
         return cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
     return cropped
 
@@ -144,15 +148,58 @@ def apply_vignette_and_grain(
     return Image.fromarray(out_u8, mode="RGB")
 
 
+def apply_color_grade_preset(
+    img: Image.Image,
+    preset: str = "vivid_cinema",
+    desaturation_factor: float = 1.06,
+) -> Image.Image:
+    """
+    Applies a director-grade color preset:
+      - vivid_cinema: rich contrast + cool-teal shadow / warm-gold highlight split
+      - cinematic_warm: golden-amber warmth + deep contrast shadows
+      - matte_storybook: muted saturation (0.76) + lifted matte blacks
+      - monochrome_noir: high-contrast achromatic grayscale
+    """
+    if preset == "monochrome_noir":
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+        lum = 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
+        smooth = lum * lum * (3.0 - 2.0 * lum)
+        mono = np.clip(0.55 * lum + 0.45 * smooth, 0.0, 1.0)
+        out = np.repeat(mono, 3, axis=-1)
+        return Image.fromarray((out * 255.0).round().astype(np.uint8), mode="RGB")
+
+    if preset == "matte_storybook":
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+        lum = 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
+        muted = np.clip(lum + 0.76 * (arr - lum), 0.0, 1.0)
+        lifted = 0.045 + 0.91 * muted
+        return Image.fromarray((lifted * 255.0).round().astype(np.uint8), mode="RGB")
+
+    if preset == "cinematic_warm":
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+        lum = 0.2126 * arr[:, :, 0:1] + 0.7152 * arr[:, :, 1:2] + 0.0722 * arr[:, :, 2:3]
+        rich = np.clip(lum + 1.04 * (arr - lum), 0.0, 1.0)
+        smooth = rich * rich * (3.0 - 2.0 * rich)
+        scurve = 0.65 * rich + 0.35 * smooth
+        warm_shift = np.array([0.032, 0.012, -0.026], dtype=np.float32)
+        graded = np.clip(scurve + (0.35 + 0.65 * lum) * warm_shift, 0.0, 1.0)
+        return Image.fromarray((graded * 255.0).round().astype(np.uint8), mode="RGB")
+
+    return apply_procedural_filmic_grade(
+        img, desaturation_factor=desaturation_factor, split_tone_strength=1.0
+    )
+
+
 def grade_image(
     source: Image.Image | Path,
     luts_dir: Path | None = None,
     lut_filename: str = "",
-    desaturation_factor: float = 0.88,
-    vignette_strength: float = 0.38,
-    grain_intensity: float = 0.025,
+    desaturation_factor: float = 1.06,
+    vignette_strength: float = 0.22,
+    grain_intensity: float = 0.014,
     output_path: Path | None = None,
     grain_seed: int | None = None,
+    color_preset: str = "vivid_cinema",
 ) -> GradedVisual:
     """
     Full optical finishing pipeline:
@@ -187,8 +234,10 @@ def grade_image(
                 working, desaturation_factor=desaturation_factor
             )
     else:
-        working = apply_procedural_filmic_grade(
-            working, desaturation_factor=desaturation_factor
+        working = apply_color_grade_preset(
+            working,
+            preset=color_preset,
+            desaturation_factor=desaturation_factor,
         )
 
     working = apply_vignette_and_grain(

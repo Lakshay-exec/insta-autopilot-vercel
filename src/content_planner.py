@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import time
 from typing import Any, Literal
 
@@ -45,11 +46,18 @@ class PostPackage(BaseModel):
     is_ai_generated: bool = False
     typography_style: Literal[
         "bold_modern",
+        "storybook_caps",
         "editorial_serif",
         "poetic_italic",
         "cinematic_display",
         "minimal_mono",
     ] = "bold_modern"
+    color_preset: Literal[
+        "vivid_cinema",
+        "cinematic_warm",
+        "matte_storybook",
+        "monochrome_noir",
+    ] = "vivid_cinema"
     text_position: Literal[
         "upper_center",
         "upper_left",
@@ -63,13 +71,14 @@ class PostPackage(BaseModel):
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw_tag in value:
-            token = "".join(ch for ch in raw_tag.strip() if ch.isalnum() or ch == "_")
-            if not token:
-                continue
-            tag = f"#{token.lower()}"
-            if tag not in seen:
-                seen.add(tag)
-                cleaned.append(tag)
+            for piece in re.split(r"[\s,]+", str(raw_tag).strip()):
+                token = "".join(ch for ch in piece if ch.isalnum() or ch == "_")
+                if not token:
+                    continue
+                tag = f"#{token.lower()}"
+                if tag not in seen:
+                    seen.add(tag)
+                    cleaned.append(tag)
         if not (5 <= len(cleaned) <= 8):
             raise ValueError(f"Expected 5-8 unique hashtags, got {len(cleaned)}.")
         return cleaned
@@ -260,9 +269,10 @@ def plan_post(
         f"- {slide_guidance}\n"
         "- accent_tag: 1-2 short uppercase words.\n"
         "- typography_style: MUST vary based on the post's mood/theme (choose one of: "
-        "'bold_modern' for punchy ambition/confidence, 'editorial_serif' for deep self-reflection, "
-        "'poetic_italic' for late-night emotional/quiet thoughts, 'cinematic_display' for epic heroic quotes, "
-        "'minimal_mono' for dry-humor/relatable inner thoughts).\n"
+        "'bold_modern' for confident/ambitious punchy quotes, 'storybook_caps' for warm organic ALL-CAPS storytelling, "
+        "'editorial_serif' for deep self-reflection, 'poetic_italic' for late-night emotional thoughts, "
+        "'cinematic_display' for epic heroic quotes, 'minimal_mono' for dry-humor relatable inner thoughts).\n"
+        "- color_preset: MUST match the mood ('vivid_cinema', 'cinematic_warm', 'matte_storybook', or 'monochrome_noir').\n"
         "- text_position: vary across 'upper_center', 'upper_left', 'lower_left', 'center_float' to fit the mood.\n"
         "- visual_prompt: MUST name a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night', 'Elden Ring tarnished sunset', 'Cyberpunk 2077 Night City rain', 'Ghost of Tsushima samurai', 'Red Dead Redemption 2 Arthur Morgan') with NO text in image.\n"
         "- caption: 1 short, real lowercase line or relatable thought (no 'tag your duo' spam).\n"

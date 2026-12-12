@@ -218,6 +218,7 @@ def execute_autopost(
                 grain_intensity=settings.grain_intensity,
                 output_path=work_dir / "graded" / f"graded_{idx:02d}.png",
                 grain_seed=100 + idx,
+                color_preset=package.color_preset,
             )
         )
 

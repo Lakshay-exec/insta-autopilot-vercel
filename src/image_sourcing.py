@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import random
 import re
@@ -132,6 +133,8 @@ def _generate_gemini_imagen(
 
 class _ImagePick(BaseModel):
     selected_index: int = Field(ge=0)
+    rejected_indices: list[int] = Field(default_factory=list)
+    all_rejected: bool = False
     reason: str = ""
 
 
@@ -140,24 +143,33 @@ def _pick_best_candidate_with_gemini(
     slide_context: str,
     api_key: str,
     model_name: str,
-) -> int:
-    """Uses Gemini multimodal vision to select the candidate image that best matches the text & upper-text composition."""
-    if not api_key or len(candidates) <= 1:
-        return 0
+) -> int | None:
+    """Uses Gemini multimodal vision to select a clean upright candidate image, or returns None if all fail quality."""
+    if not api_key or not candidates:
+        return 0 if candidates else None
 
     parts: list[types.Part | str] = [
         (
-            f"You are an Instagram creative director. Pick the ONE candidate image (0 to {len(candidates) - 1}) "
-            f"that best fits this slide text and mood:\n\"{slide_context}\"\n\n"
-            "Selection rules:\n"
-            "1. Strongly prefer clean CINEMATIC scenes, atmospheric character portraits, or fine digital art.\n"
-            "2. REJECT images that already contain text, speech bubbles, meme captions, or busy collage clutter.\n"
-            "3. Match the emotional tone of the quote and ensure clean contrast for white typography.\n"
-            "Return JSON with selected_index."
+            f"You are an Instagram creative director. Inspect candidates (0 to {len(candidates) - 1}) "
+            f"for this slide text and mood:\n\"{slide_context}\"\n\n"
+            "STRICT QUALITY & ORIENTATION RULES:\n"
+            "1. REJECT (put in rejected_indices) ANY image that is rotated 90 degrees sideways "
+            "(e.g. vertical horizon, person/character lying sideways, sideways buildings/sky).\n"
+            "2. REJECT ANY image with watermarks, social media logos (Instagram/TikTok icons), "
+            "photos of phone/laptop screens, UI bars, speech bubbles, or embedded meme text.\n"
+            "3. Among remaining upright, clean images, pick the ONE with the best aesthetic match and clean negative space.\n"
+            "4. If EVERY candidate violates rules 1 or 2, set all_rejected=true.\n"
+            "Return JSON with selected_index, rejected_indices, all_rejected, and reason."
         )
     ]
     loaded_indices: list[int] = []
     for idx, item in enumerate(candidates):
+        thumb_bytes = item.get("_thumb_bytes")
+        if thumb_bytes:
+            parts.append(f"Candidate {len(loaded_indices)}:")
+            parts.append(types.Part.from_bytes(data=thumb_bytes, mime_type="image/jpeg"))
+            loaded_indices.append(idx)
+            continue
         thumb_url = (item.get("thumbs") or {}).get("large") or (item.get("thumbs") or {}).get("small")
         if not thumb_url:
             continue
@@ -170,25 +182,36 @@ def _pick_best_candidate_with_gemini(
         except Exception:
             continue
 
-    if len(loaded_indices) <= 1:
-        return loaded_indices[0] if loaded_indices else 0
+    if not loaded_indices:
+        return None
 
     try:
         client = genai.Client(api_key=api_key)
+        # Use high-RPM flash-lite for fast per-slide vision filtering without 429s
+        vision_model = "gemini-3.5-flash-lite"
         resp = client.models.generate_content(
-            model=model_name,
+            model=vision_model,
             contents=parts,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=_ImagePick,
-                temperature=0.2,
+                temperature=0.1,
             ),
         )
         pick = _ImagePick.model_validate_json(resp.text)
-        if 0 <= pick.selected_index < len(loaded_indices):
+        if pick.all_rejected and len(pick.rejected_indices) >= len(loaded_indices):
+            logger.info("Gemini Vision rejected all %d candidates (%s).", len(loaded_indices), pick.reason[:80])
+            return None
+        if (
+            0 <= pick.selected_index < len(loaded_indices)
+            and pick.selected_index not in set(pick.rejected_indices)
+        ):
             chosen = loaded_indices[pick.selected_index]
             logger.info("Gemini Vision selected candidate %d (%s).", chosen, pick.reason[:100])
             return chosen
+        for pos, orig_idx in enumerate(loaded_indices):
+            if pos not in set(pick.rejected_indices):
+                return orig_idx
     except Exception as exc:
         logger.debug("Gemini Vision image pick skipped (%s); using top candidate.", exc)
     return loaded_indices[0]
@@ -248,6 +271,8 @@ def _fetch_wallhaven_gaming(
                 api_key=gemini_api_key,
                 model_name=gemini_model,
             )
+            if best_idx is None:
+                best_idx = 0
             ordered = [pool[best_idx]] + [p for i, p in enumerate(pool) if i != best_idx]
             for item in ordered:
                 wid = f"wallhaven:{item.get('id')}"
@@ -495,14 +520,42 @@ def _fetch_pinterest_board_rss(
     if not candidates:
         return None
 
-    pool = candidates[:4]
-    best_idx = _pick_best_candidate_with_gemini(
-        candidates=pool,
-        slide_context=slide_context,
-        api_key=gemini_api_key,
-        model_name=gemini_model,
-    )
-    ordered = [pool[best_idx]] + [p for i, p in enumerate(pool) if i != best_idx]
+    # Filter for portrait/square orientation so landscape 16:9 images are not cropped awkwardly
+    portrait_candidates: list[dict] = []
+    fallback_candidates: list[dict] = []
+    for cand in candidates:
+        thumb_url = (cand.get("thumbs") or {}).get("large") or ""
+        if thumb_url:
+            try:
+                t_resp = requests.get(thumb_url, timeout=6)
+                if t_resp.ok and t_resp.content:
+                    with Image.open(io.BytesIO(t_resp.content)) as im:
+                        w, h = im.size
+                    cand["_thumb_bytes"] = t_resp.content
+                    if h >= w * 0.85:
+                        portrait_candidates.append(cand)
+                    else:
+                        fallback_candidates.append(cand)
+                    continue
+            except Exception:
+                pass
+        fallback_candidates.append(cand)
+
+    chosen_pool = portrait_candidates if portrait_candidates else fallback_candidates
+    ordered: list[dict] = []
+    for offset in range(0, min(len(chosen_pool), 15), 5):
+        pool = chosen_pool[offset : offset + 5]
+        best_idx = _pick_best_candidate_with_gemini(
+            candidates=pool,
+            slide_context=slide_context,
+            api_key=gemini_api_key,
+            model_name=gemini_model,
+        )
+        if best_idx is not None:
+            ordered = [pool[best_idx]] + [p for i, p in enumerate(pool) if i != best_idx]
+            break
+    if not ordered:
+        ordered = chosen_pool[:5]
     for cand in ordered:
         for img_url in cand["urls"]:
             try:
