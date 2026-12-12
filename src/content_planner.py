@@ -51,7 +51,7 @@ class PostPackage(BaseModel):
         "poetic_italic",
         "cinematic_display",
         "minimal_mono",
-    ] = "bold_modern"
+    ] = "storybook_caps"
     color_preset: Literal[
         "vivid_cinema",
         "cinematic_warm",
@@ -286,10 +286,9 @@ def plan_post(
         "  * 'Act like the life you want is already waiting for you.'\n"
         f"- {slide_guidance}\n"
         "- accent_tag: 1-2 short uppercase words.\n"
-        "- typography_style: MUST vary based on the post's mood/theme (choose one of: "
-        "'bold_modern' for confident/ambitious punchy quotes, 'storybook_caps' for warm organic ALL-CAPS storytelling, "
-        "'editorial_serif' for deep self-reflection, 'poetic_italic' for late-night emotional thoughts, "
-        "'cinematic_display' for epic heroic quotes, 'minimal_mono' for dry-humor relatable inner thoughts).\n"
+        "- typography_style: DEFAULT to 'storybook_caps' (hand-lettered ALL-CAPS aesthetic) as our signature look; "
+        "only switch to 'editorial_serif', 'poetic_italic', 'bold_modern', 'cinematic_display', or 'minimal_mono' "
+        "when a specific post mood clearly demands it.\n"
         "- color_preset: MUST match the mood ('vivid_cinema', 'cinematic_warm', 'matte_storybook', or 'monochrome_noir').\n"
         "- text_position: vary across 'upper_center', 'upper_left', 'lower_left', 'center_float' to fit the mood.\n"
         "- visual_prompt: MUST name a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night', 'Elden Ring tarnished sunset', 'Cyberpunk 2077 Night City rain', 'Ghost of Tsushima samurai', 'Red Dead Redemption 2 Arthur Morgan') with NO text in image.\n"

@@ -277,8 +277,9 @@ def _select_font_for_style(
     ink_dark = (16, 18, 22, 255)
 
     if style == "storybook_caps":
+        # Default (@thefallenpoe.t / Dg1wVxEm-Il): hand-lettered ALL-CAPS warm cream / deep charcoal
         size = 46 if text_len > 70 else (52 if text_len > 45 else 56)
-        color = ink_dark if dark_ink else ink_cream
+        color = (34, 24, 26, 255) if dark_ink else (244, 241, 234, 255)
         return _load_font(fonts_dir, "PatrickHand-Regular.ttf", size=size), 1.32, color
     if style == "editorial_serif":
         size = 64 if text_len > 70 else (72 if text_len > 45 else 78)
@@ -310,7 +311,7 @@ def render_slide_image(
     post_type: str,
     slide_index: int,
     total_slides: int,
-    typography_style: str = "bold_modern",
+    typography_style: str = "storybook_caps",
     text_position: str = "upper_center",
 ) -> Image.Image:
     """
@@ -373,7 +374,7 @@ def render_slide_image(
             lx = (TARGET_WIDTH - lw) // 2
         else:
             lx = margin_x
-        if not dark_ink:
+        if not dark_ink and typography_style != "storybook_caps":
             draw.text((lx, cy + 4), line, font=headline_font, fill=(0, 0, 0, 145))
         draw.text((lx, cy), line, font=headline_font, fill=text_color)
         cy += step

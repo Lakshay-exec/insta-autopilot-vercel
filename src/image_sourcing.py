@@ -138,6 +138,59 @@ class _ImagePick(BaseModel):
     reason: str = ""
 
 
+class _OrientationFix(BaseModel):
+    rotation_cw_degrees: Literal[0, 90, 180, 270] = 0
+    reason: str = ""
+
+
+def _auto_orient_image_with_gemini(image_path: Path, api_key: str) -> None:
+    """Detects sideways/upside-down images via Gemini Vision and rotates them upright."""
+    if not api_key or not image_path.exists():
+        return
+    try:
+        with Image.open(image_path) as im:
+            thumb = im.convert("RGB")
+            thumb.thumbnail((512, 512))
+            buf = io.BytesIO()
+            thumb.save(buf, format="JPEG", quality=85)
+            thumb_bytes = buf.getvalue()
+
+        client = genai.Client(api_key=api_key)
+        resp = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=[
+                (
+                    "Inspect this image's orientation. Look at people's heads/bodies, gravity, "
+                    "horizon, buildings, and any text. Is it upright or rotated sideways/upside down?\n"
+                    "Return rotation_cw_degrees:\n"
+                    "- 0 if already upright\n"
+                    "- 90 if rotating 90 degrees CLOCKWISE makes it upright (currently tilted left)\n"
+                    "- 180 if upside down\n"
+                    "- 270 if rotating 270 degrees CLOCKWISE (90 counter-clockwise) makes it upright (currently tilted right)"
+                ),
+                types.Part.from_bytes(data=thumb_bytes, mime_type="image/jpeg"),
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=_OrientationFix,
+                temperature=0.0,
+            ),
+        )
+        fix = _OrientationFix.model_validate_json(resp.text)
+        if fix.rotation_cw_degrees in (90, 180, 270):
+            with Image.open(image_path) as orig:
+                rotated = orig.convert("RGB").rotate(-fix.rotation_cw_degrees, expand=True)
+                rotated.save(image_path, format="PNG")
+            logger.info(
+                "Auto-rotated %s by %d deg CW (%s).",
+                image_path.name,
+                fix.rotation_cw_degrees,
+                fix.reason[:80],
+            )
+    except Exception as exc:
+        logger.debug("Auto-orient check skipped (%s).", exc)
+
+
 def _pick_best_candidate_with_gemini(
     candidates: list[dict],
     slide_context: str,
@@ -677,6 +730,8 @@ def source_visuals_for_slides(
                 logger.warning("Image sourcing via %s failed for slide %d: %s", provider, idx, exc)
 
             if sourced is not None:
+                if settings.gemini_api_key and not sourced.is_ai_generated:
+                    _auto_orient_image_with_gemini(sourced.path, settings.gemini_api_key)
                 exclude.add(sourced.source_id)
                 batch_ids.add(sourced.source_id)
                 break
