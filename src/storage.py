@@ -49,7 +49,7 @@ def default_state() -> dict[str, Any]:
         "bot_settings": {
             "niche": "Cinematic PC & console game quotes (Valorant, Elden Ring, Cyberpunk 2077, RDR2, Ghost of Tsushima) blending game atmosphere with sharp real-life mindset",
             "post_format": "single",
-            "posts_per_day": 1,
+            "posts_per_day": 4,
             "quality_passes": 3,
             "setup_step": "",
             "ig_user_id": "",
