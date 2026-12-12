@@ -94,8 +94,8 @@ def _slot_theme(slot: int | None, theme: str | None) -> str | None:
     if slot in (2, 4):
         return (
             "Real-life story-worthy mindset, ambition, peace, or relatable life quotes "
-            "(ZERO gameplay tips or gaming lectures) paired with vibrant cinematic Elden Ring, "
-            "Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, or God of War artwork."
+            "(ZERO gameplay tips or gaming lectures). Pick ONE single game world for the entire post/carousel "
+            "(choose ONE of: Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, or God of War — do NOT mix games)."
         )
     return None
 

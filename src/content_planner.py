@@ -308,7 +308,10 @@ def plan_post(
         "when a specific post mood clearly demands it.\n"
         "- color_preset: MUST match the mood ('vivid_cinema', 'cinematic_warm', 'matte_storybook', or 'monochrome_noir').\n"
         "- text_position: vary across 'upper_center', 'upper_left', 'lower_left', 'center_float' to fit the mood.\n"
-        "- visual_prompt: MUST name a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night', 'Elden Ring tarnished sunset', 'Cyberpunk 2077 Night City rain', 'Ghost of Tsushima samurai', 'Red Dead Redemption 2 Arthur Morgan') with NO text in image.\n"
+        "- visual_prompt: MUST name a specific iconic PC/console game scene with NO text in image. "
+        "CRITICAL CAROUSEL COHESION RULE: If post_type='carousel', pick ONE single game/aesthetic world "
+        "(e.g. ONLY Valorant, OR ONLY Cyberpunk 2077, OR ONLY Elden Ring, OR ONLY Ghost of Tsushima, OR ONLY Red Dead Redemption 2) "
+        "and keep EVERY slide's visual_prompt AND topic locked to that SAME single niche/world—NEVER mix different games or unrelated topics in one carousel.\n"
         "- caption: 1 short, real lowercase line or relatable thought (no 'tag your duo' spam).\n"
         "- Include 5-7 relevant lowercase hashtags starting with #."
     )
