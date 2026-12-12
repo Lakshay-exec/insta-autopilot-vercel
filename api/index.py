@@ -765,6 +765,31 @@ async def receive_webhook(
     return {"status": "EVENT_RECEIVED", "processed": results}
 
 
+def _cleanup_ephemeral(
+    token: str,
+    chat_id: str,
+    state: dict[str, Any],
+    extra_ids: list[int] | None = None,
+) -> None:
+    """Deletes temporary status/prompt/user messages once their work is done."""
+    if not token or not chat_id:
+        return
+    ids = list(state.get("ephemeral_message_ids") or [])
+    if extra_ids:
+        ids.extend(extra_ids)
+    if ids:
+        delete_messages(token, chat_id, list(dict.fromkeys(int(i) for i in ids if i)))
+    state["ephemeral_message_ids"] = []
+
+
+def _track_ephemeral(state: dict[str, Any], resp: dict[str, Any] | None) -> None:
+    mid = ((resp or {}).get("result") or {}).get("message_id")
+    if mid:
+        ep = list(state.get("ephemeral_message_ids") or [])
+        ep.append(int(mid))
+        state["ephemeral_message_ids"] = ep[-30:]
+
+
 def _finalize_rejection_and_regenerate(
     settings: Settings,
     storage: Any,
@@ -808,18 +833,11 @@ def _finalize_rejection_and_regenerate(
             to_clean.extend(list(rejected_draft.get("telegram_message_ids") or []))
             if rejected_draft.get("telegram_message_id"):
                 to_clean.append(int(rejected_draft["telegram_message_id"]))
-        delete_messages(settings.telegram_bot_token, chat_id, list(dict.fromkeys(to_clean)))
+        _cleanup_ephemeral(settings.telegram_bot_token, chat_id, state, extra_ids=to_clean)
     state["cleanup_message_ids"] = []
 
     if storage is not None:
         storage.save_state(state)
-
-    if settings.telegram_bot_token and chat_id:
-        send_message(
-            settings.telegram_bot_token,
-            chat_id,
-            f"🧠 Compounding Iteration #{stats['iteration']} — regenerating a sharper replacement post...",
-        )
 
     replacement = create_and_send_draft(
         settings=settings,
@@ -943,21 +961,16 @@ async def telegram_webhook(
                     }
                 )
                 state["winning_patterns"] = winners[-50:]
-                if storage is not None:
-                    storage.save_state(state)
                 if token:
                     if cq_id:
-                        answer_callback_query(token, cq_id, f"Approved for {target.get('scheduled_date')}!")
+                        answer_callback_query(token, cq_id, f"✅ Approved & scheduled (Slot {target.get('slot')}, {target.get('scheduled_date')})!")
                     if chat_id:
                         to_clean = list(target.get("telegram_message_ids") or [])
                         if msg_id:
                             to_clean.append(int(msg_id))
-                        delete_messages(token, chat_id, list(dict.fromkeys(to_clean)))
-                        send_message(
-                            token,
-                            chat_id,
-                            f"✅ Approved & scheduled `{draft_id}` (Slot {target.get('slot')}, {target.get('scheduled_date')}).",
-                        )
+                        _cleanup_ephemeral(token, chat_id, state, extra_ids=to_clean)
+                if storage is not None:
+                    storage.save_state(state)
                 return {"ok": True, "status": "approved", "draft_id": draft_id}
 
             if action == "skipreason":
@@ -1004,49 +1017,53 @@ async def telegram_webhook(
                     storage.save_state(state)
                 return {"ok": True, "status": "awaiting_rejection_reason", "draft_id": draft_id}
 
-    # 2. Handle Text Messages (/start <passkey> or Rejection Reason)
+    # 2. Handle Text Messages (/start <passkey> or Menu / Rejection Reason)
     if "message" in update:
         msg = update["message"]
         chat_id = str((msg.get("chat") or {}).get("id") or "")
+        user_msg_id = msg.get("message_id")
         text = str(msg.get("text") or "").strip()
         authorized_chat = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
 
-        if text.startswith("/start"):
+        if text.startswith("/start") or text == "/menu":
             parts = text.split(maxsplit=1)
             provided_key = parts[1].strip() if len(parts) > 1 else ""
-            if settings.telegram_access_passkey and (
+            already_remembered = bool(authorized_chat and chat_id == authorized_chat)
+            if not already_remembered and settings.telegram_access_passkey and (
                 not provided_key
                 or not hmac.compare_digest(provided_key, settings.telegram_access_passkey)
             ):
                 if token and chat_id:
-                    send_message(
+                    r_lock = send_message(
                         token,
                         chat_id,
-                        "🔒 Passkey required. Send `/start <YOUR_PASSKEY>` to connect your account.",
+                        "🔒 One-time passkey required. Send `/start <YOUR_PASSKEY>` to connect.",
                     )
+                    _track_ephemeral(state, r_lock)
+                    if storage is not None:
+                        storage.save_state(state)
                 return {"ok": True, "status": "passkey_required"}
 
             if chat_id and state.get("telegram_chat_id") != chat_id:
                 state["telegram_chat_id"] = chat_id
-                if storage is not None:
-                    storage.save_state(state)
 
             if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
                 pending_count = sum(
                     1 for d in state.get("pending_drafts", []) if d.get("status") == "pending_approval"
                 )
                 approved_count = sum(
                     1 for d in state.get("pending_drafts", []) if d.get("status") == "approved"
                 )
-                send_message(
+                r_start = send_message(
                     token,
                     chat_id,
-                    f"✅ Connected to insta-autopilot ({settings.brand_handle}).\n"
-                    f"Pending approval: {pending_count} | Approved queue: {approved_count}\n"
-                    f"Learned rejection lessons: {len(state.get('rejection_lessons', []))}\n\n"
-                    "Use the 3 boxes below anytime:",
+                    f"✅ Connected ({settings.brand_handle}) | Pending: {pending_count} | Approved: {approved_count}",
                     reply_markup=main_menu_keyboard(),
                 )
+                _track_ephemeral(state, r_start)
+            if storage is not None:
+                storage.save_state(state)
             return {"ok": True, "status": "started", "chat_id": chat_id}
 
         if authorized_chat and chat_id != authorized_chat:
@@ -1080,13 +1097,16 @@ async def telegram_webhook(
             pending = list(state.get("pending_drafts", []))
             used_slots = {d.get("slot") for d in pending if d.get("scheduled_date") == tomorrow_iso}
             next_slot = next((s for s in (1, 2, 3, 4) if s not in used_slots), 1)
+            status_mid: int | None = None
             if token and chat_id:
-                send_message(
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
+                status_res = send_message(
                     token,
                     chat_id,
-                    f"✨ Generating a fresh post for Slot {next_slot} ({tomorrow_iso})...",
+                    f"✨ Generating a fresh post for Slot {next_slot}...",
                     reply_markup=main_menu_keyboard(),
                 )
+                status_mid = (status_res.get("result") or {}).get("message_id")
             new_draft = create_and_send_draft(
                 settings=settings,
                 storage=storage,
@@ -1095,6 +1115,8 @@ async def telegram_webhook(
                 scheduled_date=tomorrow_iso,
                 label="Generated On Demand",
             )
+            if token and chat_id and status_mid:
+                delete_messages(token, chat_id, [int(status_mid)])
             return {"ok": True, "status": "generated_new", "draft_id": new_draft["draft_id"]}
 
         # Box 2: See Scheduled Posts (with visual previews)
@@ -1111,42 +1133,53 @@ async def telegram_webhook(
                     int(d.get("slot") or 1),
                 )
             )
+            if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
             if not drafts:
                 if token and chat_id:
-                    send_message(
+                    r_empty = send_message(
                         token,
                         chat_id,
                         "📅 No scheduled or pending posts yet. Tap '✨ Generate New' to create one.",
                         reply_markup=main_menu_keyboard(),
                     )
+                    _track_ephemeral(state, r_empty)
+                    if storage is not None:
+                        storage.save_state(state)
                 return {"ok": True, "status": "listed_scheduled", "count": 0}
 
             approved_n = sum(1 for d in drafts if d.get("status") == "approved")
             pending_n = len(drafts) - approved_n
             if token and chat_id:
-                send_message(
+                r_hdr = send_message(
                     token,
                     chat_id,
-                    f"📅 Queue: {approved_n} ✅ Approved, {pending_n} ⏳ Pending.\n"
-                    f"Sending previews below (up to 6):",
+                    f"📅 Queue: {approved_n} ✅ Approved, {pending_n} ⏳ Pending:",
                     reply_markup=main_menu_keyboard(),
                 )
+                _track_ephemeral(state, r_hdr)
                 for d in drafts[:6]:
                     status_tag = "✅ APPROVED (Scheduled)" if d.get("status") == "approved" else "⏳ PENDING APPROVAL"
                     if d.get("slide_urls"):
                         try:
-                            send_draft_for_approval(
+                            sent = send_draft_for_approval(
                                 token=token,
                                 chat_id=chat_id,
                                 draft=d,
                                 label=status_tag,
                             )
+                            if isinstance(sent, tuple):
+                                d["telegram_message_ids"] = sent[1]
                         except Exception as exc:
                             logger.warning("Preview send failed for %s: %s", d.get("draft_id"), exc)
+                if storage is not None:
+                    storage.save_state(state)
             return {"ok": True, "status": "listed_scheduled", "count": len(drafts)}
 
         # Box 3: Point Out Carousel Slide
         if text in {"🎯 Fix Carousel Slide", "/fixslide"}:
+            if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
             carousels = [
                 d
                 for d in state.get("pending_drafts", [])
@@ -1154,23 +1187,29 @@ async def telegram_webhook(
             ]
             if not carousels:
                 if token and chat_id:
-                    send_message(
+                    r_nc = send_message(
                         token,
                         chat_id,
                         "🎯 No active carousel drafts in queue right now.",
                         reply_markup=main_menu_keyboard(),
                     )
+                    _track_ephemeral(state, r_nc)
+                    if storage is not None:
+                        storage.save_state(state)
                 return {"ok": True, "status": "no_carousels"}
             latest_c = carousels[-1]
             c_id = str(latest_c["draft_id"])
             s_count = len(latest_c.get("slide_urls") or latest_c.get("headlines") or [])
             if token and chat_id:
-                send_message(
+                r_pick = send_message(
                     token,
                     chat_id,
                     f"🎯 Latest carousel `{c_id}` ({latest_c.get('typography_style')}). Pick which slide to fix:",
                     reply_markup=slide_picker_keyboard(c_id, max(1, s_count)),
                 )
+                _track_ephemeral(state, r_pick)
+                if storage is not None:
+                    storage.save_state(state)
             return {"ok": True, "status": "picking_slide", "draft_id": c_id}
 
         # Handle single-slide carousel fix reason
@@ -1181,18 +1220,24 @@ async def telegram_webhook(
             state["awaiting_slide_fix"] = {}
             drafts = list(state.get("pending_drafts", []))
             target_carousel = next((d for d in drafts if d.get("draft_id") == fix_draft_id), None)
+            if token and chat_id:
+                _cleanup_ephemeral(token, chat_id, state, extra_ids=[int(user_msg_id)] if user_msg_id else None)
             if target_carousel is None:
                 if storage is not None:
                     storage.save_state(state)
                 if token and chat_id:
-                    send_message(token, chat_id, "Draft no longer in queue.", reply_markup=main_menu_keyboard())
+                    r_nf = send_message(token, chat_id, "Draft no longer in queue.", reply_markup=main_menu_keyboard())
+                    _track_ephemeral(state, r_nf)
                 return {"ok": True, "status": "draft_not_found"}
+            status_mid2: int | None = None
             if token and chat_id:
-                send_message(
+                r_sf = send_message(
                     token,
                     chat_id,
-                    f"🔧 Saved lesson for Slide {fix_slide_num}: \"{text}\"\nRegenerating ONLY Slide {fix_slide_num}...",
+                    f"🔧 Regenerating ONLY Slide {fix_slide_num}...",
+                    reply_markup=main_menu_keyboard(),
                 )
+                status_mid2 = (r_sf.get("result") or {}).get("message_id")
             updated = regenerate_carousel_slide(
                 settings=settings,
                 storage=storage,
@@ -1201,6 +1246,8 @@ async def telegram_webhook(
                 slide_num=fix_slide_num,
                 reason=text,
             )
+            if token and chat_id and status_mid2:
+                delete_messages(token, chat_id, [int(status_mid2)])
             return {
                 "ok": True,
                 "status": "slide_regenerated",
@@ -1210,6 +1257,8 @@ async def telegram_webhook(
 
         awaiting_id = str(state.get("awaiting_rejection_draft_id") or "")
         if awaiting_id and text:
+            if token and chat_id and user_msg_id:
+                delete_messages(token, chat_id, [int(user_msg_id)])
             return _finalize_rejection_and_regenerate(
                 settings=settings,
                 storage=storage,

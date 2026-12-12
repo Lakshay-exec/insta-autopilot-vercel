@@ -40,6 +40,8 @@ def default_state() -> dict[str, Any]:
         "pending_drafts": [],
         "awaiting_rejection_draft_id": "",
         "awaiting_slide_fix": {},
+        "cleanup_message_ids": [],
+        "ephemeral_message_ids": [],
         "rejection_lessons": [],
         "winning_patterns": [],
         "compounding_stats": {"approved_count": 0, "rejected_count": 0, "iteration": 0},
