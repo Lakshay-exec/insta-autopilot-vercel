@@ -441,6 +441,7 @@ def test_telegram_three_boxes_and_carousel_slide_picker(monkeypatch: pytest.Monk
     monkeypatch.setattr(api_mod, "create_storage", lambda s: fake_storage)
     monkeypatch.setattr(api_mod, "answer_callback_query", lambda *a, **kw: None)
     monkeypatch.setattr(api_mod, "send_message", lambda *a, **kw: {"result": {"message_id": 1}})
+    monkeypatch.setattr(api_mod, "send_draft_for_approval", lambda *a, **kw: 2)
     monkeypatch.setattr(
         api_mod,
         "create_and_send_draft",

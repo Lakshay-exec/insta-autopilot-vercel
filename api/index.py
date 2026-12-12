@@ -970,28 +970,52 @@ async def telegram_webhook(
             )
             return {"ok": True, "status": "generated_new", "draft_id": new_draft["draft_id"]}
 
-        # Box 2: See Scheduled Posts
+        # Box 2: See Scheduled Posts (with visual previews)
         if text in {"📅 Scheduled Posts", "/scheduled"}:
             drafts = [
                 d
                 for d in state.get("pending_drafts", [])
                 if d.get("status") in {"approved", "pending_approval", "awaiting_rejection_reason"}
             ]
-            drafts.sort(key=lambda d: (str(d.get("scheduled_date") or ""), int(d.get("slot") or 1)))
+            drafts.sort(
+                key=lambda d: (
+                    0 if d.get("status") == "approved" else 1,
+                    str(d.get("scheduled_date") or ""),
+                    int(d.get("slot") or 1),
+                )
+            )
             if not drafts:
-                msg_text = "📅 No scheduled or pending posts yet. Tap '✨ Generate New' to create one."
-            else:
-                lines = ["📅 Scheduled & Pending Queue:\n"]
-                for d in drafts[-15:]:
-                    icon = "✅" if d.get("status") == "approved" else "⏳"
-                    first_h = (d.get("headlines") or [""])[0][:48]
-                    lines.append(
-                        f"{icon} `{d.get('draft_id')}` | {d.get('scheduled_date')} Slot {d.get('slot')} "
-                        f"({str(d.get('post_type','')).upper()}, {d.get('typography_style')})\n   \"{first_h}...\""
+                if token and chat_id:
+                    send_message(
+                        token,
+                        chat_id,
+                        "📅 No scheduled or pending posts yet. Tap '✨ Generate New' to create one.",
+                        reply_markup=main_menu_keyboard(),
                     )
-                msg_text = "\n".join(lines)
+                return {"ok": True, "status": "listed_scheduled", "count": 0}
+
+            approved_n = sum(1 for d in drafts if d.get("status") == "approved")
+            pending_n = len(drafts) - approved_n
             if token and chat_id:
-                send_message(token, chat_id, msg_text, reply_markup=main_menu_keyboard())
+                send_message(
+                    token,
+                    chat_id,
+                    f"📅 Queue: {approved_n} ✅ Approved, {pending_n} ⏳ Pending.\n"
+                    f"Sending previews below (up to 6):",
+                    reply_markup=main_menu_keyboard(),
+                )
+                for d in drafts[:6]:
+                    status_tag = "✅ APPROVED (Scheduled)" if d.get("status") == "approved" else "⏳ PENDING APPROVAL"
+                    if d.get("slide_urls"):
+                        try:
+                            send_draft_for_approval(
+                                token=token,
+                                chat_id=chat_id,
+                                draft=d,
+                                label=status_tag,
+                            )
+                        except Exception as exc:
+                            logger.warning("Preview send failed for %s: %s", d.get("draft_id"), exc)
             return {"ok": True, "status": "listed_scheduled", "count": len(drafts)}
 
         # Box 3: Point Out Carousel Slide
