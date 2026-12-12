@@ -22,7 +22,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from src.color_grade import GradedVisual, grade_image  # noqa: E402
 from src.comment_replier import handle_webhook_comments, verify_meta_signature  # noqa: E402
 from src.config import Settings, load_settings  # noqa: E402
-from src.content_planner import PostPackage, build_offline_sample_package, plan_post  # noqa: E402
+from src.content_planner import PostPackage, SlideContent, build_offline_sample_package, plan_post  # noqa: E402
 from src.image_sourcing import source_visuals_for_slides  # noqa: E402
 from src.insights import PerformanceBrief, audit_performance, build_default_brief  # noqa: E402
 from src.publisher import (  # noqa: E402
@@ -32,14 +32,16 @@ from src.publisher import (  # noqa: E402
     publish_single_post,
     resolve_instagram_user_id,
 )
-from src.renderer import render_post_slides  # noqa: E402
+from src.renderer import render_post_slides, render_slide_image  # noqa: E402
 from src.storage import create_storage, default_state  # noqa: E402
 from src.telegram_bot import (  # noqa: E402
     SAMPLE_STYLE_MATRIX,
     answer_callback_query,
     edit_message_reply_markup,
+    main_menu_keyboard,
     send_draft_for_approval,
     send_message,
+    slide_picker_keyboard,
 )
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
 from src.valorant_meme import plan_valorant_meme, render_valorant_meme_carousel  # noqa: E402
@@ -240,6 +242,8 @@ def create_and_send_draft(
         "slide_keys": slide_keys,
         "source_ids": [item.source_id for item in sourced],
         "headlines": [s.headline for s in package.slides],
+        "visual_prompts": [s.visual_prompt for s in package.slides],
+        "accent_tags": [s.accent_tag for s in package.slides],
         "telegram_message_id": None,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -261,6 +265,138 @@ def create_and_send_draft(
     pending = list(state.get("pending_drafts", []))
     pending.append(draft)
     state["pending_drafts"] = pending[-40:]
+    if storage is not None:
+        storage.save_state(state)
+    return draft
+
+
+def regenerate_carousel_slide(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    draft: dict[str, Any],
+    slide_num: int,
+    reason: str,
+) -> dict[str, Any]:
+    """Replaces ONE pointed-out slide in a carousel draft, saves the lesson, and resends."""
+    idx = slide_num - 1
+    headlines = list(draft.get("headlines") or [])
+    if idx < 0 or idx >= len(headlines):
+        raise ValueError(f"Slide {slide_num} out of range for draft {draft.get('draft_id')}.")
+
+    lessons = list(state.get("rejection_lessons", []))
+    lessons.append(
+        {
+            "reason": f"[Slide {slide_num}] {reason}",
+            "topic_title": draft.get("topic_title", ""),
+            "typography_style": draft.get("typography_style", ""),
+            "color_preset": draft.get("color_preset", ""),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    state["rejection_lessons"] = lessons[-25:]
+
+    lesson_texts = [
+        f"- {item.get('reason', '')}"
+        for item in state.get("rejection_lessons", [])
+        if item.get("reason")
+    ]
+    run_id = uuid.uuid4().hex[:10]
+    work_dir = settings.temp_dir / run_id
+    trends = collect_daily_trends(settings=settings, state=state, allow_network=False)
+
+    new_headline = headlines[idx]
+    visual_prompts = list(draft.get("visual_prompts") or [])
+    new_vprompt = visual_prompts[idx] if idx < len(visual_prompts) else f"{new_headline} cinematic game art"
+    accent_tags = list(draft.get("accent_tags") or [])
+    new_tag = accent_tags[idx] if idx < len(accent_tags) else "MINDSET"
+
+    if settings.gemini_api_key:
+        fix_pkg = plan_post(
+            settings=settings,
+            trends=trends,
+            brief=build_default_brief(settings.niche_name),
+            preferred_post_type="single",
+            theme=f"Rewrite ONLY this single slide (Slide {slide_num}) fixing user feedback: {reason}. Previous line: {new_headline}",
+            recent_headlines=state.get("recent_headlines", []),
+            rejection_lessons=lesson_texts,
+            forced_style=(
+                str(draft.get("typography_style", "bold_modern")),
+                str(draft.get("color_preset", "cinematic_warm")),
+                str(draft.get("text_position", "upper_center")),
+            ),
+        )
+        new_headline = fix_pkg.slides[0].headline
+        new_vprompt = fix_pkg.slides[0].visual_prompt
+        new_tag = fix_pkg.slides[0].accent_tag
+
+    used_ids = set(state.get("used_image_ids", []))
+    sourced = source_visuals_for_slides(
+        prompts=[f"{new_headline} | {new_vprompt}"],
+        settings=settings,
+        work_dir=work_dir / "raw",
+        used_ids=used_ids,
+        allow_offline_fallback=True,
+        rejection_lessons=lesson_texts,
+    )
+    graded = grade_image(
+        source=sourced[0].path,
+        luts_dir=settings.luts_dir,
+        lut_filename=settings.lut_filename,
+        desaturation_factor=settings.desaturation_factor,
+        vignette_strength=settings.vignette_strength,
+        grain_intensity=settings.grain_intensity,
+        output_path=work_dir / "graded" / f"graded_{slide_num:02d}.png",
+        grain_seed=200 + slide_num,
+        color_preset=str(draft.get("color_preset", "cinematic_warm")),
+    )
+    slide_img = render_slide_image(
+        slide=SlideContent(headline=new_headline, body="", accent_tag=new_tag, visual_prompt=new_vprompt),
+        visual=graded,
+        settings=settings,
+        post_type="carousel",
+        slide_index=slide_num,
+        total_slides=len(headlines),
+        typography_style=str(draft.get("typography_style", "bold_modern")),
+        text_position=str(draft.get("text_position", "upper_center")),
+    )
+    out_path = work_dir / "slides" / f"slide_{slide_num:02d}_{run_id[:4]}.png"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    slide_img.save(out_path, format="PNG", optimize=True)
+
+    slide_keys = list(draft.get("slide_keys") or [])
+    slide_urls = list(draft.get("slide_urls") or [])
+    if storage is not None:
+        old_key = slide_keys[idx] if idx < len(slide_keys) else None
+        new_key, new_url = storage.upload_slide(out_path, run_id=f"draft_{draft['draft_id']}")
+        if idx < len(slide_keys):
+            slide_keys[idx] = new_key
+        if idx < len(slide_urls):
+            slide_urls[idx] = new_url
+        if old_key:
+            storage.delete_objects([old_key])
+
+    headlines[idx] = new_headline
+    if idx < len(visual_prompts):
+        visual_prompts[idx] = new_vprompt
+    draft["headlines"] = headlines
+    draft["visual_prompts"] = visual_prompts
+    draft["slide_keys"] = slide_keys
+    draft["slide_urls"] = slide_urls
+    draft["status"] = "pending_approval"
+    state["used_image_ids"] = (list(state.get("used_image_ids", [])) + [sourced[0].source_id])[-300:]
+    state["recent_headlines"] = (list(state.get("recent_headlines", [])) + [new_headline])[-120:]
+
+    chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
+    if settings.telegram_bot_token and chat_id:
+        msg_id = send_draft_for_approval(
+            token=settings.telegram_bot_token,
+            chat_id=chat_id,
+            draft=draft,
+            label=f"Updated Slide {slide_num} (lesson applied)",
+        )
+        draft["telegram_message_id"] = msg_id
+
     if storage is not None:
         storage.save_state(state)
     return draft
@@ -653,12 +789,54 @@ async def telegram_webhook(
         if ":" in data:
             action, draft_id = data.split(":", 1)
             drafts = list(state.get("pending_drafts", []))
+            if action == "pickslide":
+                if ":" not in draft_id:
+                    return {"ok": True, "status": "invalid_pickslide"}
+                real_draft_id, slide_str = draft_id.split(":", 1)
+                slide_num = int(slide_str)
+                real_target = next((d for d in drafts if d.get("draft_id") == real_draft_id), None)
+                if real_target is None:
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Draft no longer in queue.")
+                    return {"ok": True, "status": "draft_not_found"}
+                state["awaiting_slide_fix"] = {"draft_id": real_draft_id, "slide_num": slide_num}
+                if storage is not None:
+                    storage.save_state(state)
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, f"Selected Slide {slide_num}")
+                    if chat_id:
+                        send_message(
+                            token,
+                            chat_id,
+                            f"🎯 Pointed out **Slide {slide_num}** of `{real_draft_id}`.\n\n"
+                            "Reply with what is wrong on this specific slide "
+                            "(e.g. 'sideways image', 'text covers face', 'weak quote') "
+                            f"and I will fix ONLY Slide {slide_num} and resend the carousel.",
+                            reply_markup={"force_reply": True, "selective": True},
+                        )
+                return {"ok": True, "status": "awaiting_slide_fix", "draft_id": real_draft_id, "slide_num": slide_num}
+
             target = next((d for d in drafts if d.get("draft_id") == draft_id), None)
 
             if target is None:
                 if token and cq_id:
                     answer_callback_query(token, cq_id, "Draft no longer in queue.")
                 return {"ok": True, "status": "draft_not_found"}
+
+            if action == "fixslide":
+                slide_count = len(target.get("slide_urls") or target.get("headlines") or [])
+                if token:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, "Pick the slide to fix.")
+                    if chat_id:
+                        send_message(
+                            token,
+                            chat_id,
+                            f"🎯 Which slide in carousel `{draft_id}` has an issue?",
+                            reply_markup=slide_picker_keyboard(draft_id, max(1, slide_count)),
+                        )
+                return {"ok": True, "status": "picking_slide", "draft_id": draft_id}
 
             if action == "approve":
                 target["status"] = "approved"
@@ -738,7 +916,9 @@ async def telegram_webhook(
                     chat_id,
                     f"✅ Connected to insta-autopilot ({settings.brand_handle}).\n"
                     f"Pending approval: {pending_count} | Approved queue: {approved_count}\n"
-                    f"Learned rejection lessons: {len(state.get('rejection_lessons', []))}",
+                    f"Learned rejection lessons: {len(state.get('rejection_lessons', []))}\n\n"
+                    "Use the 3 boxes below anytime:",
+                    reply_markup=main_menu_keyboard(),
                 )
             return {"ok": True, "status": "started", "chat_id": chat_id}
 
@@ -764,6 +944,118 @@ async def telegram_webhook(
             state["telegram_chat_id"] = chat_id
             if storage is not None:
                 storage.save_state(state)
+
+        # Box 1: Start Generating New
+        if text in {"✨ Generate New", "/generate"}:
+            state["awaiting_rejection_draft_id"] = ""
+            state["awaiting_slide_fix"] = {}
+            tomorrow_iso = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+            pending = list(state.get("pending_drafts", []))
+            used_slots = {d.get("slot") for d in pending if d.get("scheduled_date") == tomorrow_iso}
+            next_slot = next((s for s in (1, 2, 3, 4) if s not in used_slots), 1)
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    f"✨ Generating a fresh post for Slot {next_slot} ({tomorrow_iso})...",
+                    reply_markup=main_menu_keyboard(),
+                )
+            new_draft = create_and_send_draft(
+                settings=settings,
+                storage=storage,
+                state=state,
+                slot=next_slot,
+                scheduled_date=tomorrow_iso,
+                label="Generated On Demand",
+            )
+            return {"ok": True, "status": "generated_new", "draft_id": new_draft["draft_id"]}
+
+        # Box 2: See Scheduled Posts
+        if text in {"📅 Scheduled Posts", "/scheduled"}:
+            drafts = [
+                d
+                for d in state.get("pending_drafts", [])
+                if d.get("status") in {"approved", "pending_approval", "awaiting_rejection_reason"}
+            ]
+            drafts.sort(key=lambda d: (str(d.get("scheduled_date") or ""), int(d.get("slot") or 1)))
+            if not drafts:
+                msg_text = "📅 No scheduled or pending posts yet. Tap '✨ Generate New' to create one."
+            else:
+                lines = ["📅 Scheduled & Pending Queue:\n"]
+                for d in drafts[-15:]:
+                    icon = "✅" if d.get("status") == "approved" else "⏳"
+                    first_h = (d.get("headlines") or [""])[0][:48]
+                    lines.append(
+                        f"{icon} `{d.get('draft_id')}` | {d.get('scheduled_date')} Slot {d.get('slot')} "
+                        f"({str(d.get('post_type','')).upper()}, {d.get('typography_style')})\n   \"{first_h}...\""
+                    )
+                msg_text = "\n".join(lines)
+            if token and chat_id:
+                send_message(token, chat_id, msg_text, reply_markup=main_menu_keyboard())
+            return {"ok": True, "status": "listed_scheduled", "count": len(drafts)}
+
+        # Box 3: Point Out Carousel Slide
+        if text in {"🎯 Fix Carousel Slide", "/fixslide"}:
+            carousels = [
+                d
+                for d in state.get("pending_drafts", [])
+                if d.get("post_type") == "carousel" and d.get("status") in {"pending_approval", "approved"}
+            ]
+            if not carousels:
+                if token and chat_id:
+                    send_message(
+                        token,
+                        chat_id,
+                        "🎯 No active carousel drafts in queue right now.",
+                        reply_markup=main_menu_keyboard(),
+                    )
+                return {"ok": True, "status": "no_carousels"}
+            latest_c = carousels[-1]
+            c_id = str(latest_c["draft_id"])
+            s_count = len(latest_c.get("slide_urls") or latest_c.get("headlines") or [])
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    f"🎯 Latest carousel `{c_id}` ({latest_c.get('typography_style')}). Pick which slide to fix:",
+                    reply_markup=slide_picker_keyboard(c_id, max(1, s_count)),
+                )
+            return {"ok": True, "status": "picking_slide", "draft_id": c_id}
+
+        # Handle single-slide carousel fix reason
+        slide_fix = state.get("awaiting_slide_fix") or {}
+        if isinstance(slide_fix, dict) and slide_fix.get("draft_id") and text:
+            fix_draft_id = str(slide_fix["draft_id"])
+            fix_slide_num = int(slide_fix.get("slide_num", 1))
+            state["awaiting_slide_fix"] = {}
+            drafts = list(state.get("pending_drafts", []))
+            target_carousel = next((d for d in drafts if d.get("draft_id") == fix_draft_id), None)
+            if target_carousel is None:
+                if storage is not None:
+                    storage.save_state(state)
+                if token and chat_id:
+                    send_message(token, chat_id, "Draft no longer in queue.", reply_markup=main_menu_keyboard())
+                return {"ok": True, "status": "draft_not_found"}
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    f"🔧 Saved lesson for Slide {fix_slide_num}: \"{text}\"\nRegenerating ONLY Slide {fix_slide_num}...",
+                )
+            updated = regenerate_carousel_slide(
+                settings=settings,
+                storage=storage,
+                state=state,
+                draft=target_carousel,
+                slide_num=fix_slide_num,
+                reason=text,
+            )
+            return {
+                "ok": True,
+                "status": "slide_regenerated",
+                "draft_id": updated["draft_id"],
+                "slide_num": fix_slide_num,
+            }
 
         awaiting_id = str(state.get("awaiting_rejection_draft_id") or "")
         if awaiting_id and text:

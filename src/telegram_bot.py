@@ -106,15 +106,39 @@ def set_telegram_webhook(token: str, webhook_url: str, secret_token: str = "") -
     return resp.json()
 
 
-def _approval_keyboard(draft_id: str) -> dict[str, Any]:
+def main_menu_keyboard() -> dict[str, Any]:
+    """Persistent 3-box Telegram reply keyboard."""
     return {
-        "inline_keyboard": [
+        "keyboard": [
             [
-                {"text": "✅ Approve", "callback_data": f"approve:{draft_id}"},
-                {"text": "❌ Reject", "callback_data": f"reject:{draft_id}"},
+                {"text": "✨ Generate New"},
+                {"text": "📅 Scheduled Posts"},
+                {"text": "🎯 Fix Carousel Slide"},
             ]
-        ]
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True,
     }
+
+
+def _approval_keyboard(draft_id: str, post_type: str = "single") -> dict[str, Any]:
+    row = [
+        {"text": "✅ Approve", "callback_data": f"approve:{draft_id}"},
+        {"text": "❌ Reject", "callback_data": f"reject:{draft_id}"},
+    ]
+    if post_type == "carousel":
+        row.append({"text": "🎯 Fix 1 Slide", "callback_data": f"fixslide:{draft_id}"})
+    return {"inline_keyboard": [row]}
+
+
+def slide_picker_keyboard(draft_id: str, slide_count: int) -> dict[str, Any]:
+    """Inline buttons to point out one specific slide from a carousel."""
+    buttons = [
+        {"text": f"Slide {i}", "callback_data": f"pickslide:{draft_id}:{i}"}
+        for i in range(1, min(slide_count, 10) + 1)
+    ]
+    rows = [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+    return {"inline_keyboard": rows}
 
 
 def _format_draft_summary(draft: dict[str, Any], label: str = "") -> str:
@@ -148,7 +172,7 @@ def send_draft_for_approval(
     with inline Approve / Reject buttons. Returns the control message_id.
     """
     summary = _format_draft_summary(draft, label=label)
-    keyboard = _approval_keyboard(draft["draft_id"])
+    keyboard = _approval_keyboard(draft["draft_id"], post_type=str(draft.get("post_type", "single")))
     slide_urls: list[str] = list(draft.get("slide_urls") or [])
 
     if local_paths:

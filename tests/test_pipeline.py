@@ -407,3 +407,74 @@ def test_telegram_approval_and_rejection_feedback_loop(monkeypatch: pytest.Monke
     assert r_txt.json()["replacement_draft_id"] == "d222"
     assert mem_state["rejection_lessons"][-1]["reason"] == "Text was covering the face"
     assert fake_storage.delete_objects.called
+
+
+def test_telegram_three_boxes_and_carousel_slide_picker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+    import api.index as api_mod
+    from src.storage import default_state
+
+    mem_state = default_state()
+    mem_state["telegram_chat_id"] = "999"
+    mem_state["pending_drafts"] = [
+        {
+            "draft_id": "c777",
+            "slot": 2,
+            "scheduled_date": "2026-12-14",
+            "status": "pending_approval",
+            "post_type": "carousel",
+            "typography_style": "storybook_caps",
+            "color_preset": "matte_storybook",
+            "topic_title": "Carousel test",
+            "caption": "Test caption",
+            "slide_urls": ["https://ex.com/1.jpg", "https://ex.com/2.jpg", "https://ex.com/3.jpg"],
+            "slide_keys": ["k1", "k2", "k3"],
+            "headlines": ["Slide 1", "Slide 2", "Slide 3"],
+        }
+    ]
+
+    fake_storage = MagicMock()
+    fake_storage.load_state.side_effect = lambda: mem_state
+    fake_storage.save_state.side_effect = lambda st: mem_state.update(st)
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-test-token")
+    monkeypatch.setattr(api_mod, "create_storage", lambda s: fake_storage)
+    monkeypatch.setattr(api_mod, "answer_callback_query", lambda *a, **kw: None)
+    monkeypatch.setattr(api_mod, "send_message", lambda *a, **kw: {"result": {"message_id": 1}})
+    monkeypatch.setattr(
+        api_mod,
+        "create_and_send_draft",
+        lambda **kw: {"draft_id": "new999"},
+    )
+    monkeypatch.setattr(
+        api_mod,
+        "regenerate_carousel_slide",
+        lambda **kw: {**kw["draft"], "status": "pending_approval"},
+    )
+
+    client = TestClient(api_mod.app)
+
+    r_sched = client.post("/api/telegram", json={"message": {"chat": {"id": 999}, "text": "📅 Scheduled Posts"}})
+    assert r_sched.status_code == 200
+    assert r_sched.json()["status"] == "listed_scheduled"
+    assert r_sched.json()["count"] == 1
+
+    r_gen = client.post("/api/telegram", json={"message": {"chat": {"id": 999}, "text": "✨ Generate New"}})
+    assert r_gen.status_code == 200
+    assert r_gen.json()["status"] == "generated_new"
+    assert r_gen.json()["draft_id"] == "new999"
+
+    r_pick = client.post(
+        "/api/telegram",
+        json={"callback_query": {"id": "cq2", "data": "pickslide:c777:2", "message": {"chat": {"id": 999}, "message_id": 11}}},
+    )
+    assert r_pick.status_code == 200
+    assert r_pick.json()["slide_num"] == 2
+
+    r_fix = client.post(
+        "/api/telegram",
+        json={"message": {"chat": {"id": 999}, "text": "Slide 2 image is blurry"}},
+    )
+    assert r_fix.status_code == 200
+    assert r_fix.json()["status"] == "slide_regenerated"
+    assert r_fix.json()["slide_num"] == 2
