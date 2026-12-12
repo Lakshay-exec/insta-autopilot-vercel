@@ -164,6 +164,7 @@ def _build_post_artifacts(
         used_ids=used_image_ids,
         sample_image=sample_image,
         allow_offline_fallback=True,
+        rejection_lessons=lesson_texts or None,
     )
     if any(item.is_ai_generated for item in sourced):
         package.is_ai_generated = True

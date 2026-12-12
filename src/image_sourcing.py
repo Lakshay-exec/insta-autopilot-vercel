@@ -143,10 +143,19 @@ def _pick_best_candidate_with_gemini(
     slide_context: str,
     api_key: str,
     model_name: str,
+    rejection_lessons: list[str] | None = None,
 ) -> int | None:
     """Uses Gemini multimodal vision to select a clean upright candidate image, or returns None if all fail quality."""
     if not api_key or not candidates:
         return 0 if candidates else None
+
+    lessons_note = ""
+    if rejection_lessons:
+        lessons_note = (
+            "\n4. USER FEEDBACK TO STRICTLY AVOID:\n"
+            + "\n".join(f"   - {l}" for l in rejection_lessons[-8:])
+            + "\n"
+        )
 
     parts: list[types.Part | str] = [
         (
@@ -157,7 +166,8 @@ def _pick_best_candidate_with_gemini(
             "(e.g. vertical horizon, person/character lying sideways, sideways buildings/sky).\n"
             "2. REJECT ANY image with watermarks, social media logos (Instagram/TikTok icons), "
             "photos of phone/laptop screens, UI bars, speech bubbles, or embedded meme text.\n"
-            "3. Among remaining upright, clean images, pick the ONE with the best aesthetic match and clean negative space.\n"
+            "3. Among remaining upright, clean images, pick the ONE with the best aesthetic match and clean negative space."
+            f"{lessons_note}\n"
             "4. If EVERY candidate violates rules 1 or 2, set all_rejected=true.\n"
             "Return JSON with selected_index, rejected_indices, all_rejected, and reason."
         )
@@ -470,6 +480,7 @@ def _fetch_pinterest_board_rss(
     allow_recycle: bool = False,
     current_batch_ids: set[str] | None = None,
     cached_pins: list[dict] | None = None,
+    rejection_lessons: list[str] | None = None,
 ) -> SourcedImage | None:
     """Fetches curated pins from public Pinterest board .rss feeds with Gemini Vision selection."""
     if not board_urls:
@@ -550,6 +561,7 @@ def _fetch_pinterest_board_rss(
             slide_context=slide_context,
             api_key=gemini_api_key,
             model_name=gemini_model,
+            rejection_lessons=rejection_lessons,
         )
         if best_idx is not None:
             ordered = [pool[best_idx]] + [p for i, p in enumerate(pool) if i != best_idx]
@@ -584,6 +596,7 @@ def source_visuals_for_slides(
     used_ids: set[str] | None = None,
     sample_image: Path | None = None,
     allow_offline_fallback: bool = False,
+    rejection_lessons: list[str] | None = None,
 ) -> list[SourcedImage]:
     exclude = set(used_ids or set())
     batch_ids: set[str] = set()
@@ -638,6 +651,7 @@ def source_visuals_for_slides(
                         allow_recycle=(settings.image_provider == "pinterest"),
                         current_batch_ids=batch_ids,
                         cached_pins=cached_pinterest_pins,
+                        rejection_lessons=rejection_lessons,
                     )
                 elif provider == "pexels" and settings.pexels_api_key:
                     sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
