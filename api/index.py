@@ -639,10 +639,14 @@ async def telegram_webhook(
         cq_id = str(cq.get("id", ""))
         data = str(cq.get("data", ""))
         msg = cq.get("message") or {}
-        chat_id = str((msg.get("chat") or {}).get("id") or settings.telegram_chat_id or state.get("telegram_chat_id") or "")
+        chat_id = str((msg.get("chat") or {}).get("id") or "")
         msg_id = msg.get("message_id")
-
-        if chat_id and not state.get("telegram_chat_id"):
+        authorized_chat = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
+        if authorized_chat and chat_id != authorized_chat:
+            if token and cq_id:
+                answer_callback_query(token, cq_id, "Unauthorized chat.")
+            return {"ok": True, "status": "unauthorized_chat"}
+        if not authorized_chat and chat_id and not settings.telegram_access_passkey:
             state["telegram_chat_id"] = chat_id
 
         if ":" in data:
@@ -694,18 +698,33 @@ async def telegram_webhook(
                         )
                 return {"ok": True, "status": "awaiting_rejection_reason", "draft_id": draft_id}
 
-    # 2. Handle Text Messages (/start or Rejection Reason)
+    # 2. Handle Text Messages (/start <passkey> or Rejection Reason)
     if "message" in update:
         msg = update["message"]
         chat_id = str((msg.get("chat") or {}).get("id") or "")
         text = str(msg.get("text") or "").strip()
-
-        if chat_id and state.get("telegram_chat_id") != chat_id:
-            state["telegram_chat_id"] = chat_id
-            if storage is not None:
-                storage.save_state(state)
+        authorized_chat = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
 
         if text.startswith("/start"):
+            parts = text.split(maxsplit=1)
+            provided_key = parts[1].strip() if len(parts) > 1 else ""
+            if settings.telegram_access_passkey and (
+                not provided_key
+                or not hmac.compare_digest(provided_key, settings.telegram_access_passkey)
+            ):
+                if token and chat_id:
+                    send_message(
+                        token,
+                        chat_id,
+                        "🔒 Passkey required. Send `/start <YOUR_PASSKEY>` to connect your account.",
+                    )
+                return {"ok": True, "status": "passkey_required"}
+
+            if chat_id and state.get("telegram_chat_id") != chat_id:
+                state["telegram_chat_id"] = chat_id
+                if storage is not None:
+                    storage.save_state(state)
+
             if token and chat_id:
                 pending_count = sum(
                     1 for d in state.get("pending_drafts", []) if d.get("status") == "pending_approval"
@@ -716,11 +735,34 @@ async def telegram_webhook(
                 send_message(
                     token,
                     chat_id,
-                    f"Connected to insta-autopilot ({settings.brand_handle}).\n"
+                    f"✅ Connected to insta-autopilot ({settings.brand_handle}).\n"
                     f"Pending approval: {pending_count} | Approved queue: {approved_count}\n"
                     f"Learned rejection lessons: {len(state.get('rejection_lessons', []))}",
                 )
             return {"ok": True, "status": "started", "chat_id": chat_id}
+
+        if authorized_chat and chat_id != authorized_chat:
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    "🔒 Unauthorized chat. Send `/start <YOUR_PASSKEY>` to connect.",
+                )
+            return {"ok": True, "status": "unauthorized_chat"}
+
+        if not authorized_chat and settings.telegram_access_passkey:
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    "🔒 Please authenticate first with `/start <YOUR_PASSKEY>`.",
+                )
+            return {"ok": True, "status": "passkey_required"}
+
+        if chat_id and state.get("telegram_chat_id") != chat_id:
+            state["telegram_chat_id"] = chat_id
+            if storage is not None:
+                storage.save_state(state)
 
         awaiting_id = str(state.get("awaiting_rejection_draft_id") or "")
         if awaiting_id and text:
