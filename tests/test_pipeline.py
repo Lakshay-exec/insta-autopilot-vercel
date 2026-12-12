@@ -32,7 +32,11 @@ from src.comment_replier import (
 )
 from src.config import load_settings
 from src.content_planner import build_offline_sample_package, parse_post_package
-from src.image_sourcing import _extract_pinterest_image_urls, normalize_pinterest_rss_url
+from src.image_sourcing import (
+    _extract_pinterest_image_urls,
+    _fetch_pinterest_board_rss,
+    normalize_pinterest_rss_url,
+)
 from src.insights import FormatRatio, PerformanceBrief, compute_distribution_score
 from src.publisher import publish_carousel_post
 from src.renderer import render_post_slides
@@ -305,3 +309,39 @@ def test_pinterest_rss_url_and_hires_extraction() -> None:
     )
     assert urls[0] == "https://i.pinimg.com/originals/ab/cd/ef/12345.jpg"
     assert "https://i.pinimg.com/736x/ab/cd/ef/12345.jpg" in urls
+
+
+def test_pinterest_only_recycles_board_pins_when_all_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Board</title>
+      <item>
+        <guid>pin_1</guid>
+        <description>&lt;img src="https://i.pinimg.com/236x/11/22/33/pin1.jpg" /&gt;</description>
+      </item>
+    </channel></rss>"""
+
+    fake_rss = MagicMock(ok=True, content=rss_xml)
+    buf = io.BytesIO()
+    _make_sample_rgb(800, 1000).save(buf, format="JPEG")
+    fake_img = MagicMock(ok=True, content=buf.getvalue())
+    fake_img.raise_for_status = lambda: None
+
+    monkeypatch.setattr(
+        "src.image_sourcing.requests.get",
+        lambda url, **kwargs: fake_rss if url.endswith(".rss") else fake_img,
+    )
+
+    dest = tmp_path / "pin.png"
+    res = _fetch_pinterest_board_rss(
+        board_urls=["https://www.pinterest.com/lakshay/board/"],
+        slide_context="quiet confidence",
+        dest_path=dest,
+        exclude_ids={"pinterest:pin_1"},
+        allow_recycle=True,
+    )
+    assert res is not None
+    assert res.provider == "pinterest_rss"
+    assert res.source_id == "pinterest:pin_1"
+    assert dest.exists()

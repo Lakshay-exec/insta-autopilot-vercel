@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -433,12 +434,14 @@ def _fetch_pinterest_board_rss(
     exclude_ids: set[str],
     gemini_api_key: str = "",
     gemini_model: str = "gemini-3.8-flash",
+    allow_recycle: bool = False,
+    current_batch_ids: set[str] | None = None,
 ) -> SourcedImage | None:
     """Fetches curated pins from public Pinterest board .rss feeds with Gemini Vision selection."""
     if not board_urls:
         return None
 
-    candidates: list[dict] = []
+    all_pins: list[dict] = []
     for board_url in board_urls:
         rss_url = normalize_pinterest_rss_url(board_url)
         if not rss_url:
@@ -452,14 +455,14 @@ def _fetch_pinterest_board_rss(
             if not resp.ok:
                 continue
             parsed = feedparser.parse(resp.content)
-            for entry in parsed.entries[:30]:
+            for entry in parsed.entries[:50]:
                 pin_id = f"pinterest:{entry.get('id') or entry.get('link') or ''}"
-                if not pin_id or pin_id in exclude_ids:
+                if not pin_id:
                     continue
                 urls = _extract_pinterest_image_urls(entry)
                 if not urls:
                     continue
-                candidates.append(
+                all_pins.append(
                     {
                         "id": pin_id,
                         "urls": urls,
@@ -468,6 +471,16 @@ def _fetch_pinterest_board_rss(
                 )
         except Exception as exc:
             logger.warning("Pinterest RSS fetch failed for '%s': %s", rss_url, exc)
+
+    if not all_pins:
+        return None
+
+    batch_used = current_batch_ids or set()
+    candidates = [p for p in all_pins if p["id"] not in exclude_ids and p["id"] not in batch_used]
+    if not candidates and allow_recycle:
+        # Repeat from the board when all pins were previously used, preferring pins not in this carousel
+        candidates = [p for p in all_pins if p["id"] not in batch_used] or list(all_pins)
+        random.shuffle(candidates)
 
     if not candidates:
         return None
@@ -496,7 +509,7 @@ def _fetch_pinterest_board_rss(
 
 
 def _provider_order(preferred: str) -> list[str]:
-    if preferred in {"pexels", "unsplash", "gemini"}:
+    if preferred in {"pexels", "unsplash", "gemini", "pinterest"}:
         return [preferred]
     return ["pinterest", "pexels", "unsplash", "wallhaven", "openverse", "freetogame", "gemini"]
 
@@ -510,6 +523,7 @@ def source_visuals_for_slides(
     allow_offline_fallback: bool = False,
 ) -> list[SourcedImage]:
     exclude = set(used_ids or set())
+    batch_ids: set[str] = set()
     results: list[SourcedImage] = []
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -541,6 +555,8 @@ def source_visuals_for_slides(
                         exclude,
                         gemini_api_key=settings.gemini_api_key,
                         gemini_model=settings.gemini_model,
+                        allow_recycle=(settings.image_provider == "pinterest"),
+                        current_batch_ids=batch_ids,
                     )
                 elif provider == "pexels" and settings.pexels_api_key:
                     sourced = _fetch_pexels(prompt, settings.pexels_api_key, dest_path, exclude)
@@ -567,6 +583,7 @@ def source_visuals_for_slides(
 
             if sourced is not None:
                 exclude.add(sourced.source_id)
+                batch_ids.add(sourced.source_id)
                 break
 
         if sourced is None:

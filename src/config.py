@@ -57,7 +57,7 @@ class Settings(BaseModel):
     r2_slides_prefix: str = "tmp/slides"
 
     # Image Sourcing
-    image_provider: Literal["auto", "pexels", "unsplash", "gemini"] = "auto"
+    image_provider: Literal["auto", "pexels", "unsplash", "gemini", "pinterest"] = "auto"
     pexels_api_key: str = ""
     unsplash_access_key: str = ""
     pinterest_boards: list[str] = Field(default_factory=list)
@@ -166,7 +166,7 @@ def load_settings(
     default_subreddits = ["VALORANT", "pcgaming", "gaming", "cs2"]
 
     provider_raw = os.environ.get("IMAGE_PROVIDER", "auto").strip().lower()
-    if provider_raw not in {"auto", "pexels", "unsplash", "gemini"}:
+    if provider_raw not in {"auto", "pexels", "unsplash", "gemini", "pinterest"}:
         provider_raw = "auto"
 
     ig_username = os.environ.get("IG_USERNAME", "").strip().lstrip("@")
