@@ -43,6 +43,19 @@ class PostPackage(BaseModel):
     caption: str = Field(min_length=20, max_length=2000)
     hashtags: list[str]
     is_ai_generated: bool = False
+    typography_style: Literal[
+        "bold_modern",
+        "editorial_serif",
+        "poetic_italic",
+        "cinematic_display",
+        "minimal_mono",
+    ] = "bold_modern"
+    text_position: Literal[
+        "upper_center",
+        "upper_left",
+        "lower_left",
+        "center_float",
+    ] = "upper_center"
 
     @field_validator("hashtags")
     @classmethod
@@ -246,6 +259,11 @@ def plan_post(
         "  * 'Act like the life you want is already waiting for you.'\n"
         f"- {slide_guidance}\n"
         "- accent_tag: 1-2 short uppercase words.\n"
+        "- typography_style: MUST vary based on the post's mood/theme (choose one of: "
+        "'bold_modern' for punchy ambition/confidence, 'editorial_serif' for deep self-reflection, "
+        "'poetic_italic' for late-night emotional/quiet thoughts, 'cinematic_display' for epic heroic quotes, "
+        "'minimal_mono' for dry-humor/relatable inner thoughts).\n"
+        "- text_position: vary across 'upper_center', 'upper_left', 'lower_left', 'center_float' to fit the mood.\n"
         "- visual_prompt: MUST name a specific iconic PC/console game scene (e.g. 'Valorant Jett neon night', 'Elden Ring tarnished sunset', 'Cyberpunk 2077 Night City rain', 'Ghost of Tsushima samurai', 'Red Dead Redemption 2 Arthur Morgan') with NO text in image.\n"
         "- caption: 1 short, real lowercase line or relatable thought (no 'tag your duo' spam).\n"
         "- Include 5-7 relevant lowercase hashtags starting with #."

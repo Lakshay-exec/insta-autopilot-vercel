@@ -117,14 +117,19 @@ def _measure_multiline_height(
     return total
 
 
-def _apply_readability_scrim(base: Image.Image, mode: str) -> Image.Image:
+def _apply_readability_scrim(base: Image.Image, text_position: str) -> Image.Image:
     """
-    Cinematic director scrim: softly darkens only the upper text band so white
-    typography is razor-sharp while the lower 60% game artwork stays bright & vivid.
+    Adaptive cinematic scrim: softly darkens only the text region ('upper_*',
+    'lower_left', or 'center_float') so artwork shines in full vivid color.
     """
     y = np.linspace(0.0, 1.0, TARGET_HEIGHT, dtype=np.float32)[:, None]
 
-    alpha = np.interp(y, [0.0, 0.24, 0.42, 0.58, 1.0], [125.0, 142.0, 82.0, 10.0, 0.0])
+    if text_position == "lower_left":
+        alpha = np.interp(y, [0.0, 0.45, 0.65, 0.85, 1.0], [0.0, 10.0, 75.0, 145.0, 165.0])
+    elif text_position == "center_float":
+        alpha = np.interp(y, [0.0, 0.25, 0.50, 0.75, 1.0], [35.0, 105.0, 135.0, 105.0, 35.0])
+    else:
+        alpha = np.interp(y, [0.0, 0.24, 0.42, 0.58, 1.0], [125.0, 142.0, 82.0, 10.0, 0.0])
 
     scrim_rgba = np.zeros((TARGET_HEIGHT, TARGET_WIDTH, 4), dtype=np.uint8)
     scrim_rgba[:, :, 0] = 6
@@ -212,6 +217,30 @@ def _draw_bottom_bar(
     return line_y
 
 
+def _select_font_for_style(
+    fonts_dir: Path,
+    style: str,
+    text_len: int,
+) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, float, tuple[int, int, int, int]]:
+    """Returns (font, line_height_ratio, text_color) tuned for each editorial mood."""
+    if style == "editorial_serif":
+        size = 64 if text_len > 70 else (72 if text_len > 45 else 78)
+        return _load_font(fonts_dir, "InstrumentSerif-Regular.ttf", size=size), 1.12, (249, 246, 240, 255)
+    if style == "poetic_italic":
+        size = 60 if text_len > 70 else (68 if text_len > 45 else 74)
+        return _load_font(fonts_dir, "CormorantGaramond-Italic.ttf", size=size, weight=600), 1.14, (248, 245, 238, 255)
+    if style == "cinematic_display":
+        size = 50 if text_len > 70 else (56 if text_len > 45 else 62)
+        return _load_font(fonts_dir, "Cinzel.ttf", size=size, weight=700), 1.18, (255, 252, 244, 255)
+    if style == "minimal_mono":
+        size = 42 if text_len > 70 else (46 if text_len > 45 else 50)
+        return _load_font(fonts_dir, "JetBrainsMono.ttf", size=size, weight=500), 1.28, (242, 244, 248, 255)
+
+    # Default: bold_modern
+    size = 56 if text_len > 70 else (62 if text_len > 45 else 66)
+    return _load_font(fonts_dir, "PlusJakartaSans.ttf", size=size, weight=700), 1.16, (255, 255, 255, 255)
+
+
 def render_slide_image(
     slide: SlideContent,
     visual: GradedVisual,
@@ -219,14 +248,11 @@ def render_slide_image(
     post_type: str,
     slide_index: int,
     total_slides: int,
+    typography_style: str = "bold_modern",
+    text_position: str = "upper_center",
 ) -> Image.Image:
     """
-    Composites a minimalist 1080x1350 slide in clean editorial style:
-      - No watermarks, borders, tags, or printed slide numbers.
-      - Bold geometric sans-serif (#FFFFFF) in the upper-middle (~28-44% Y)
-        above the lower-half game artwork.
-      - Slide 1 (cover) & single cards: center-aligned.
-      - Carousel slides 2..N: left-aligned.
+    Composites a minimalist 1080x1350 slide with mood-matched typography and adaptive scrims.
     """
     if post_type == "single":
         mode = "quote"
@@ -235,27 +261,40 @@ def render_slide_image(
     else:
         mode = "reading"
 
-    canvas = _apply_readability_scrim(visual.background, mode=mode)
+    # Slide 1 uses requested text_position; reading slides keep consistent alignment if upper_center
+    active_pos = text_position
+    if mode == "reading" and text_position == "upper_center":
+        active_pos = "upper_left"
+
+    canvas = _apply_readability_scrim(visual.background, text_position=active_pos)
     ui_layer = Image.new("RGBA", (TARGET_WIDTH, TARGET_HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ui_layer)
 
-    margin_x = 114
+    margin_x = 112
     max_text_w = TARGET_WIDTH - (margin_x * 2)
-    text_len = len(slide.headline.strip())
-    font_size = 56 if text_len > 70 else (62 if text_len > 45 else 66)
-    headline_font = _load_font(settings.fonts_dir, "PlusJakartaSans.ttf", size=font_size, weight=700)
-
     clean_headline = slide.headline.strip().replace("*", "")
+    if typography_style == "cinematic_display":
+        clean_headline = clean_headline.upper()
+
+    headline_font, line_ratio, text_color = _select_font_for_style(
+        settings.fonts_dir, typography_style, len(clean_headline)
+    )
     lines = wrap_text(draw, clean_headline, headline_font, max_text_w)
-    line_ratio = 1.16
     block_h = _measure_multiline_height(draw, lines, headline_font, line_ratio)
 
-    # Sit cleanly in the upper-middle zone (~27% - 43% of 1350px) above game subject
-    top_y = max(280, min(420, int(TARGET_HEIGHT * 0.34) - block_h // 2))
+    if active_pos == "lower_left":
+        top_y = max(760, TARGET_HEIGHT - 165 - block_h)
+        centered = False
+    elif active_pos == "center_float":
+        top_y = max(240, (TARGET_HEIGHT - block_h) // 2)
+        centered = True
+    else:
+        top_y = max(260, min(420, int(TARGET_HEIGHT * 0.34) - block_h // 2))
+        centered = active_pos == "upper_center"
+
     sample_bbox = draw.textbbox((0, 0), "Ag", font=headline_font)
     step = int(round(max(12, sample_bbox[3] - sample_bbox[1]) * line_ratio))
 
-    centered = mode in {"quote", "cover"}
     cy = top_y
     for line in lines:
         if centered:
@@ -264,9 +303,8 @@ def render_slide_image(
             lx = (TARGET_WIDTH - lw) // 2
         else:
             lx = margin_x
-        # Soft atmospheric drop shadow for crisp separation
-        draw.text((lx, cy + 4), line, font=headline_font, fill=(0, 0, 0, 150))
-        draw.text((lx, cy), line, font=headline_font, fill=(255, 255, 255, 255))
+        draw.text((lx, cy + 4), line, font=headline_font, fill=(0, 0, 0, 155))
+        draw.text((lx, cy), line, font=headline_font, fill=text_color)
         cy += step
 
     return Image.alpha_composite(canvas, ui_layer).convert("RGB")
@@ -296,6 +334,8 @@ def render_post_slides(
             post_type=package.post_type,
             slide_index=idx,
             total_slides=total,
+            typography_style=package.typography_style,
+            text_position=package.text_position,
         )
         out_path = output_dir / f"slide_{idx:02d}.png"
         rendered.save(out_path, format="PNG", optimize=True)

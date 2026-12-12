@@ -150,10 +150,9 @@ def _pick_best_candidate_with_gemini(
             f"You are an Instagram creative director. Pick the ONE candidate image (0 to {len(candidates) - 1}) "
             f"that best fits this slide text and mood:\n\"{slide_context}\"\n\n"
             "Selection rules:\n"
-            "1. Match the emotional tone, game world, and character mood of the text.\n"
-            "2. Prefer images with darker/cleaner space in the upper 45% so white headline text is super readable, "
-            "and the main character/subject sits cleanly in the lower 55%.\n"
-            "3. Avoid cluttered images with embedded logos or text.\n"
+            "1. Strongly prefer clean CINEMATIC scenes, atmospheric character portraits, or fine digital art.\n"
+            "2. REJECT images that already contain text, speech bubbles, meme captions, or busy collage clutter.\n"
+            "3. Match the emotional tone of the quote and ensure clean contrast for white typography.\n"
             "Return JSON with selected_index."
         )
     ]
@@ -395,8 +394,17 @@ def _fetch_reddit_gaming_visual(
 
 
 def normalize_pinterest_rss_url(board_url: str) -> str:
-    """Converts any Pinterest board URL into its official public .rss feed URL."""
-    cleaned = board_url.strip().split("?")[0].rstrip("/")
+    """Converts any Pinterest board URL (including pin.it short links) into its .rss feed URL."""
+    cleaned = board_url.strip()
+    if not cleaned:
+        return ""
+    if "pin.it/" in cleaned:
+        try:
+            res = requests.get(cleaned, allow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            cleaned = res.url
+        except Exception:
+            pass
+    cleaned = cleaned.split("?")[0].rstrip("/")
     if not cleaned:
         return ""
     if cleaned.endswith(".rss"):
