@@ -44,6 +44,7 @@ def default_state() -> dict[str, Any]:
         "awaiting_slide_fix": {},
         "cleanup_message_ids": [],
         "ephemeral_message_ids": [],
+        "timed_messages": [],
         "rejection_lessons": [],
         "winning_patterns": [],
         "compounding_stats": {"approved_count": 0, "rejected_count": 0, "iteration": 0},
@@ -70,6 +71,8 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
         sanitized["banned_image_ids"] = sanitized["banned_image_ids"][-1000:]
     if isinstance(sanitized.get("banned_image_hashes"), list):
         sanitized["banned_image_hashes"] = sanitized["banned_image_hashes"][-1000:]
+    if isinstance(sanitized.get("timed_messages"), list):
+        sanitized["timed_messages"] = sanitized["timed_messages"][-120:]
     if isinstance(sanitized.get("published_posts"), list):
         sanitized["published_posts"] = sanitized["published_posts"][-150:]
     if isinstance(sanitized.get("pending_drafts"), list):

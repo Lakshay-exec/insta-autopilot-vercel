@@ -309,6 +309,7 @@ def create_and_send_draft(
         else:
             draft["telegram_message_id"] = sent
             draft["telegram_message_ids"] = [sent]
+        _schedule_auto_delete(state, chat_id, list(draft["telegram_message_ids"]), minutes=30)
 
     state["used_image_ids"] = (list(state.get("used_image_ids", [])) + draft["source_ids"])[-300:]
     state["recent_headlines"] = (list(state.get("recent_headlines", [])) + draft["headlines"])[-120:]
@@ -452,6 +453,7 @@ def regenerate_carousel_slide(
         else:
             draft["telegram_message_id"] = sent
             draft["telegram_message_ids"] = [sent]
+        _schedule_auto_delete(state, chat_id, list(draft["telegram_message_ids"]), minutes=30)
 
     if storage is not None:
         storage.save_state(state)
@@ -741,10 +743,18 @@ def execute_autopost(
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
+    settings = load_settings()
+    if settings.telegram_bot_token and settings.has_storage_credentials():
+        try:
+            st = create_storage(settings)
+            if st is not None:
+                _sweep_expired_telegram_messages(settings, st, st.load_state())
+        except Exception:
+            pass
     return {
         "status": "ok",
         "service": "insta-autopilot-vercel",
-        "graph_api_version": load_settings().graph_api_version,
+        "graph_api_version": settings.graph_api_version,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -836,12 +846,70 @@ def _cleanup_ephemeral(
     state["ephemeral_message_ids"] = []
 
 
-def _track_ephemeral(state: dict[str, Any], resp: dict[str, Any] | None) -> None:
+def _schedule_auto_delete(
+    state: dict[str, Any],
+    chat_id: str,
+    msg_ids: list[int],
+    minutes: int = 30,
+) -> None:
+    """Schedules Telegram messages for automatic deletion after `minutes`."""
+    if not chat_id or not msg_ids:
+        return
+    delete_at = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+    timed = list(state.get("timed_messages") or [])
+    existing = {int(item.get("message_id", 0)) for item in timed}
+    for mid in msg_ids:
+        if mid and int(mid) not in existing:
+            timed.append({"chat_id": str(chat_id), "message_id": int(mid), "delete_at": delete_at})
+            existing.add(int(mid))
+    state["timed_messages"] = timed[-120:]
+
+
+def _sweep_expired_telegram_messages(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+) -> int:
+    """Deletes any Telegram messages whose 30-minute TTL has expired."""
+    token = settings.telegram_bot_token
+    timed = list(state.get("timed_messages") or [])
+    if not token or not timed:
+        return 0
+    now = datetime.now(timezone.utc)
+    keep: list[dict[str, Any]] = []
+    by_chat: dict[str, list[int]] = {}
+    for item in timed:
+        try:
+            exp = datetime.fromisoformat(str(item.get("delete_at", "")).replace("Z", "+00:00"))
+            if exp <= now:
+                cid = str(item.get("chat_id") or "")
+                mid = int(item.get("message_id") or 0)
+                if cid and mid:
+                    by_chat.setdefault(cid, []).append(mid)
+                continue
+        except Exception:
+            pass
+        keep.append(item)
+
+    removed = 0
+    for cid, mids in by_chat.items():
+        delete_messages(token, cid, mids)
+        removed += len(mids)
+    if removed:
+        state["timed_messages"] = keep
+        if storage is not None:
+            storage.save_state(state)
+    return removed
+
+
+def _track_ephemeral(state: dict[str, Any], resp: dict[str, Any] | None, chat_id: str = "") -> None:
     mid = ((resp or {}).get("result") or {}).get("message_id")
     if mid:
         ep = list(state.get("ephemeral_message_ids") or [])
         ep.append(int(mid))
         state["ephemeral_message_ids"] = ep[-30:]
+        if chat_id:
+            _schedule_auto_delete(state, chat_id, [int(mid)], minutes=30)
 
 
 def _finalize_rejection_and_regenerate(
@@ -1118,6 +1186,7 @@ def _handle_specific_rejection(
         else:
             draft["telegram_message_id"] = sent
             draft["telegram_message_ids"] = [sent]
+        _schedule_auto_delete(state, chat_id, list(draft["telegram_message_ids"]), minutes=30)
     if storage is not None:
         storage.save_state(state)
     return {"ok": True, "status": f"fixed_{reason_mode}", "draft_id": draft_id}
@@ -1140,6 +1209,7 @@ async def telegram_webhook(
     storage = create_storage(settings)
     state = storage.load_state() if storage is not None else default_state()
     token = settings.telegram_bot_token
+    _sweep_expired_telegram_messages(settings, storage, state)
 
     # 1. Handle Inline Button Clicks (Approve / Reject)
     if "callback_query" in update:
