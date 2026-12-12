@@ -74,6 +74,21 @@ def edit_message_reply_markup(
         logger.debug("editMessageReplyMarkup failed: %s", exc)
 
 
+def delete_messages(token: str, chat_id: str | int, message_ids: list[int]) -> None:
+    """Best-effort Telegram chat cleaner: removes old preview/prompt messages."""
+    for mid in message_ids:
+        if not mid:
+            continue
+        try:
+            requests.post(
+                _api_url(token, "deleteMessage"),
+                json={"chat_id": str(chat_id), "message_id": int(mid)},
+                timeout=10,
+            )
+        except Exception as exc:
+            logger.debug("deleteMessage(%s) skipped: %s", mid, exc)
+
+
 def edit_message_text(
     token: str,
     chat_id: str | int,
@@ -166,10 +181,10 @@ def send_draft_for_approval(
     draft: dict[str, Any],
     local_paths: list[Path] | None = None,
     label: str = "",
-) -> int:
+) -> tuple[int, list[int]]:
     """
     Sends the rendered post (single image or carousel media group) to Telegram
-    with inline Approve / Reject buttons. Returns the control message_id.
+    with inline Approve / Reject buttons. Returns (control_message_id, all_sent_message_ids).
     """
     summary = _format_draft_summary(draft, label=label)
     keyboard = _approval_keyboard(draft["draft_id"], post_type=str(draft.get("post_type", "single")))
@@ -189,7 +204,8 @@ def send_draft_for_approval(
                     timeout=45,
                 )
             resp.raise_for_status()
-            return int(resp.json()["result"]["message_id"])
+            mid = int(resp.json()["result"]["message_id"])
+            return mid, [mid]
 
         media = []
         files = {}
@@ -208,11 +224,13 @@ def send_draft_for_approval(
                 timeout=60,
             )
             resp.raise_for_status()
+            group_ids = [int(m["message_id"]) for m in resp.json().get("result", []) if m.get("message_id")]
         finally:
             for fh in handles:
                 fh.close()
         ctrl = send_message(token, chat_id, summary, reply_markup=keyboard)
-        return int(ctrl["result"]["message_id"])
+        ctrl_id = int(ctrl["result"]["message_id"])
+        return ctrl_id, group_ids + [ctrl_id]
 
     if len(slide_urls) == 1:
         resp = requests.post(
@@ -226,7 +244,8 @@ def send_draft_for_approval(
             timeout=30,
         )
         resp.raise_for_status()
-        return int(resp.json()["result"]["message_id"])
+        mid = int(resp.json()["result"]["message_id"])
+        return mid, [mid]
 
     media = [{"type": "photo", "media": url} for url in slide_urls[:10]]
     resp = requests.post(
@@ -235,5 +254,7 @@ def send_draft_for_approval(
         timeout=45,
     )
     resp.raise_for_status()
+    group_ids = [int(m["message_id"]) for m in resp.json().get("result", []) if m.get("message_id")]
     ctrl = send_message(token, chat_id, summary, reply_markup=keyboard)
-    return int(ctrl["result"]["message_id"])
+    ctrl_id = int(ctrl["result"]["message_id"])
+    return ctrl_id, group_ids + [ctrl_id]

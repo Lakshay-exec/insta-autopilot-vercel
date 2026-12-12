@@ -37,6 +37,7 @@ from src.storage import create_storage, default_state  # noqa: E402
 from src.telegram_bot import (  # noqa: E402
     SAMPLE_STYLE_MATRIX,
     answer_callback_query,
+    delete_messages,
     edit_message_reply_markup,
     main_menu_keyboard,
     send_draft_for_approval,
@@ -252,14 +253,19 @@ def create_and_send_draft(
 
     chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
     if settings.telegram_bot_token and chat_id:
-        msg_id = send_draft_for_approval(
+        sent = send_draft_for_approval(
             token=settings.telegram_bot_token,
             chat_id=chat_id,
             draft=draft,
             local_paths=None if slide_urls else rendered_slides,
             label=label,
         )
-        draft["telegram_message_id"] = msg_id
+        if isinstance(sent, tuple):
+            draft["telegram_message_id"] = sent[0]
+            draft["telegram_message_ids"] = sent[1]
+        else:
+            draft["telegram_message_id"] = sent
+            draft["telegram_message_ids"] = [sent]
 
     state["used_image_ids"] = (list(state.get("used_image_ids", [])) + draft["source_ids"])[-300:]
     state["recent_headlines"] = (list(state.get("recent_headlines", [])) + draft["headlines"])[-120:]
@@ -391,13 +397,18 @@ def regenerate_carousel_slide(
 
     chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
     if settings.telegram_bot_token and chat_id:
-        msg_id = send_draft_for_approval(
+        sent = send_draft_for_approval(
             token=settings.telegram_bot_token,
             chat_id=chat_id,
             draft=draft,
             label=f"Updated Slide {slide_num} (lesson applied)",
         )
-        draft["telegram_message_id"] = msg_id
+        if isinstance(sent, tuple):
+            draft["telegram_message_id"] = sent[0]
+            draft["telegram_message_ids"] = sent[1]
+        else:
+            draft["telegram_message_id"] = sent
+            draft["telegram_message_ids"] = [sent]
 
     if storage is not None:
         storage.save_state(state)
@@ -790,6 +801,16 @@ def _finalize_rejection_and_regenerate(
     if rejected_draft and storage is not None and rejected_draft.get("slide_keys"):
         storage.delete_objects(list(rejected_draft["slide_keys"]))
     state["pending_drafts"] = [d for d in drafts if d.get("draft_id") != draft_id]
+
+    if settings.telegram_bot_token and chat_id:
+        to_clean = list(state.get("cleanup_message_ids") or [])
+        if rejected_draft:
+            to_clean.extend(list(rejected_draft.get("telegram_message_ids") or []))
+            if rejected_draft.get("telegram_message_id"):
+                to_clean.append(int(rejected_draft["telegram_message_id"]))
+        delete_messages(settings.telegram_bot_token, chat_id, list(dict.fromkeys(to_clean)))
+    state["cleanup_message_ids"] = []
+
     if storage is not None:
         storage.save_state(state)
 
@@ -927,13 +948,15 @@ async def telegram_webhook(
                 if token:
                     if cq_id:
                         answer_callback_query(token, cq_id, f"Approved for {target.get('scheduled_date')}!")
-                    if chat_id and msg_id:
-                        edit_message_reply_markup(token, chat_id, int(msg_id), reply_markup={"inline_keyboard": []})
                     if chat_id:
+                        to_clean = list(target.get("telegram_message_ids") or [])
+                        if msg_id:
+                            to_clean.append(int(msg_id))
+                        delete_messages(token, chat_id, list(dict.fromkeys(to_clean)))
                         send_message(
                             token,
                             chat_id,
-                            f"✅ Approved draft `{draft_id}` (Slot {target.get('slot')}, {target.get('scheduled_date')}).",
+                            f"✅ Approved & scheduled `{draft_id}` (Slot {target.get('slot')}, {target.get('scheduled_date')}).",
                         )
                 return {"ok": True, "status": "approved", "draft_id": draft_id}
 
@@ -955,26 +978,30 @@ async def telegram_webhook(
             if action == "reject":
                 target["status"] = "awaiting_rejection_reason"
                 state["awaiting_rejection_draft_id"] = draft_id
+                if token and chat_id:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, "Removed preview — reason optional.")
+                    to_clean = list(target.get("telegram_message_ids") or [])
+                    if msg_id:
+                        to_clean.append(int(msg_id))
+                    delete_messages(token, chat_id, list(dict.fromkeys(to_clean)))
+                    prompt_res = send_message(
+                        token,
+                        chat_id,
+                        f"❌ Rejected `{draft_id}` (preview removed).\n\n"
+                        "Optional: reply with what to fix (e.g. image, font, quote) "
+                        "OR tap below to skip reason & regenerate immediately:",
+                        reply_markup={
+                            "inline_keyboard": [
+                                [{"text": "⏭️ Skip Reason (Regenerate Now)", "callback_data": f"skipreason:{draft_id}"}]
+                            ]
+                        },
+                    )
+                    prompt_mid = (prompt_res.get("result") or {}).get("message_id")
+                    if prompt_mid:
+                        state["cleanup_message_ids"] = [int(prompt_mid)]
                 if storage is not None:
                     storage.save_state(state)
-                if token:
-                    if cq_id:
-                        answer_callback_query(token, cq_id, "Reason is optional.")
-                    if chat_id and msg_id:
-                        edit_message_reply_markup(token, chat_id, int(msg_id), reply_markup={"inline_keyboard": []})
-                    if chat_id:
-                        send_message(
-                            token,
-                            chat_id,
-                            f"❌ Rejected `{draft_id}`.\n\n"
-                            "Optional: reply with what to fix (e.g. image, font, quote) "
-                            "OR tap below to skip reason & regenerate immediately:",
-                            reply_markup={
-                                "inline_keyboard": [
-                                    [{"text": "⏭️ Skip Reason (Regenerate Now)", "callback_data": f"skipreason:{draft_id}"}]
-                                ]
-                            },
-                        )
                 return {"ok": True, "status": "awaiting_rejection_reason", "draft_id": draft_id}
 
     # 2. Handle Text Messages (/start <passkey> or Rejection Reason)
