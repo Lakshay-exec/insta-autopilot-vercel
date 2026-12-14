@@ -422,21 +422,16 @@ def plan_post(
 
 
 class BatchSingleItem(BaseModel):
-    headline: str = Field(min_length=6, max_length=120)
-    visual_prompt: str = Field(min_length=6, max_length=220)
-    color_preset: Literal[
-        "vivid_cinema",
-        "cinematic_warm",
-        "matte_storybook",
-        "monochrome_noir",
-    ] = "vivid_cinema"
-    text_position: Literal["upper_center", "upper_left", "lower_left", "center_float"] = "upper_center"
-    caption: str = Field(min_length=10, max_length=400)
+    headline: str
+    visual_prompt: str
+    color_preset: str = "vivid_cinema"
+    text_position: str = "upper_center"
+    caption: str
     hashtags: list[str] = Field(default_factory=lambda: ["#gaming", "#mindset", "#quotes", "#valorant", "#cinema"])
 
 
 class BatchSinglesPackage(BaseModel):
-    items: list[BatchSingleItem] = Field(min_length=1, max_length=24)
+    items: list[BatchSingleItem]
 
 
 def plan_batch_singles(
@@ -474,7 +469,7 @@ def plan_batch_singles(
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)
-    for model_name in ("gemini-3.5-flash", "gemini-3.5-flash-lite", settings.gemini_model):
+    for model_name in ("gemini-3.5-flash-lite", "gemini-3.5-flash", settings.gemini_model):
         try:
             resp = client.models.generate_content(
                 model=model_name,
@@ -486,6 +481,13 @@ def plan_batch_singles(
                 ),
             )
             parsed = BatchSinglesPackage.model_validate_json(resp.text)
+            valid_presets = {"vivid_cinema", "cinematic_warm", "matte_storybook", "monochrome_noir"}
+            valid_pos = {"upper_center", "upper_left", "lower_left", "center_float"}
+            for it in parsed.items:
+                if it.color_preset not in valid_presets:
+                    it.color_preset = "vivid_cinema"
+                if it.text_position not in valid_pos:
+                    it.text_position = "upper_center"
             if parsed.items:
                 return parsed.items[:count]
         except Exception as exc:
