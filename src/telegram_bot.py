@@ -281,3 +281,55 @@ def send_draft_for_approval(
     ctrl = send_message(token, chat_id, summary, reply_markup=keyboard)
     ctrl_id = int(ctrl["result"]["message_id"])
     return ctrl_id, group_ids + [ctrl_id]
+
+
+def send_indexed_batch(
+    token: str,
+    chat_id: str | int,
+    batch_items: list[dict[str, Any]],
+    scheduled_date: str,
+) -> list[int]:
+    """
+    Sends up to 20 numbered sample posts in 2 MediaGroups (#1-10, #11-20)
+    followed by 1 Selection Dialogue Box. Returns all sent message_ids.
+    """
+    sent_ids: list[int] = []
+    for chunk_start in range(0, len(batch_items), 10):
+        chunk = batch_items[chunk_start : chunk_start + 10]
+        media = [
+            {
+                "type": "photo",
+                "media": item["slide_urls"][0],
+                "caption": f"#{item['index']} — {(item.get('headlines') or [''])[0][:90]}",
+            }
+            for item in chunk
+            if item.get("slide_urls")
+        ]
+        if not media:
+            continue
+        resp = requests.post(
+            _api_url(token, "sendMediaGroup"),
+            json={"chat_id": str(chat_id), "media": media},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        sent_ids.extend(
+            int(m["message_id"]) for m in resp.json().get("result", []) if m.get("message_id")
+        )
+
+    dialogue = send_message(
+        token,
+        chat_id,
+        f"📋 **20 Daily Ideas Ready for {scheduled_date}** (#1 to #{len(batch_items)})\n\n"
+        "Reply with the **index numbers** you want for tomorrow's 4 slots "
+        "(e.g. `2, 5, 11, 18`), and I will schedule them & scrap all the rest:",
+        reply_markup={
+            "inline_keyboard": [
+                [{"text": "🗑️ Scrap All 20", "callback_data": "batch:scrap_all"}]
+            ]
+        },
+    )
+    d_mid = (dialogue.get("result") or {}).get("message_id")
+    if d_mid:
+        sent_ids.append(int(d_mid))
+    return sent_ids

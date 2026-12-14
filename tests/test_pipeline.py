@@ -500,3 +500,57 @@ def test_perceptual_dhash_blocks_banned_reuploads() -> None:
     # Slightly resized/recompressed copy should still match as banned
     reupload = img.resize((400, 500), Image.Resampling.BILINEAR)
     assert is_dhash_banned(reupload, {dhash}) is True
+
+
+def test_telegram_20_batch_selection_and_scrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+    import api.index as api_mod
+    from src.storage import default_state
+
+    mem_state = default_state()
+    mem_state["telegram_chat_id"] = "999"
+    mem_state["active_batch"] = {
+        "batch_id": "b123",
+        "scheduled_date": "2026-12-16",
+        "telegram_message_ids": [101, 102, 103],
+        "items": [
+            {
+                "index": i,
+                "draft_id": f"b123_{i:02d}",
+                "post_type": "single",
+                "typography_style": "storybook_caps",
+                "color_preset": "vivid_cinema",
+                "text_position": "upper_center",
+                "topic_title": f"Topic {i}",
+                "caption": f"Cap {i}",
+                "slide_urls": [f"https://ex.com/{i}.jpg"],
+                "slide_keys": [f"key_{i}"],
+                "headlines": [f"Headline {i}"],
+            }
+            for i in range(1, 21)
+        ],
+    }
+
+    fake_storage = MagicMock()
+    fake_storage.load_state.side_effect = lambda: mem_state
+    fake_storage.save_state.side_effect = lambda st: mem_state.update(st)
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot-test-token")
+    monkeypatch.setattr(api_mod, "create_storage", lambda s: fake_storage)
+    monkeypatch.setattr(api_mod, "delete_messages", lambda *a, **kw: None)
+    monkeypatch.setattr(api_mod, "send_message", lambda *a, **kw: {"result": {"message_id": 200}})
+
+    client = TestClient(api_mod.app)
+    r = client.post(
+        "/api/telegram",
+        json={"message": {"chat": {"id": 999, "id_x": 1}, "message_id": 55, "text": "2, 5, 11, 18"}},
+    )
+    assert r.status_code == 200
+    assert r.json()["status"] == "batch_selected"
+    assert r.json()["selected"] == [2, 5, 11, 18]
+    assert len(mem_state["pending_drafts"]) == 4
+    assert [d["slot"] for d in mem_state["pending_drafts"]] == [1, 2, 3, 4]
+    assert mem_state["active_batch"] == {}
+    # 16 unselected blobs should be deleted
+    deleted_keys = fake_storage.delete_objects.call_args[0][0]
+    assert len(deleted_keys) == 16

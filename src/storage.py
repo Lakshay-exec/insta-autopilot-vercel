@@ -40,6 +40,8 @@ def default_state() -> dict[str, Any]:
         "replied_comment_ids": [],
         "telegram_chat_id": "",
         "pending_drafts": [],
+        "active_batch": {},
+        "last_batch_date": "",
         "awaiting_rejection_draft_id": "",
         "awaiting_slide_fix": {},
         "cleanup_message_ids": [],

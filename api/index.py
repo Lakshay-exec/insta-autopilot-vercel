@@ -5,8 +5,10 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -22,7 +24,13 @@ if str(_PROJECT_ROOT) not in sys.path:
 from src.color_grade import GradedVisual, grade_image  # noqa: E402
 from src.comment_replier import handle_webhook_comments, verify_meta_signature  # noqa: E402
 from src.config import Settings, load_settings  # noqa: E402
-from src.content_planner import PostPackage, SlideContent, build_offline_sample_package, plan_post  # noqa: E402
+from src.content_planner import (  # noqa: E402
+    PostPackage,
+    SlideContent,
+    build_offline_sample_package,
+    plan_batch_singles,
+    plan_post,
+)
 from src.image_sourcing import compute_image_dhash, source_visuals_for_slides  # noqa: E402
 from src.insights import PerformanceBrief, audit_performance, build_default_brief  # noqa: E402
 from src.publisher import (  # noqa: E402
@@ -42,6 +50,7 @@ from src.telegram_bot import (  # noqa: E402
     edit_message_text,
     main_menu_keyboard,
     send_draft_for_approval,
+    send_indexed_batch,
     send_message,
     setup_menu_keyboard,
     slide_picker_keyboard,
@@ -322,6 +331,152 @@ def create_and_send_draft(
     return draft
 
 
+def generate_daily_20_batch(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    scheduled_date: str,
+    count: int = 20,
+) -> dict[str, Any]:
+    """
+    Generates `count` (20) indexed single-post samples in parallel, stages them,
+    sends them as numbered Telegram MediaGroups + 1 Selection Dialogue Box.
+    """
+    bot_cfg = state.get("bot_settings") or {}
+    lesson_texts = [
+        f"- {item.get('reason', '')}"
+        for item in state.get("rejection_lessons", [])
+        if item.get("reason")
+    ]
+    concepts = plan_batch_singles(
+        settings=settings,
+        count=count,
+        recent_headlines=state.get("recent_headlines", []),
+        rejection_lessons=lesson_texts or None,
+        winning_patterns=state.get("winning_patterns") or None,
+        niche_override=str(bot_cfg.get("niche") or "") or None,
+    )
+
+    batch_id = uuid.uuid4().hex[:8]
+    work_dir = settings.temp_dir / f"batch_{batch_id}"
+    used_ids = set(state.get("used_image_ids", []))
+    banned_ids = set(state.get("banned_image_ids", []))
+    banned_hashes = set(state.get("banned_image_hashes", []))
+
+    sourced_list = source_visuals_for_slides(
+        prompts=[f"{c.headline} | {c.visual_prompt}" for c in concepts],
+        settings=settings,
+        work_dir=work_dir / "raw",
+        used_ids=used_ids,
+        allow_offline_fallback=True,
+        rejection_lessons=lesson_texts or None,
+        banned_ids=banned_ids,
+        banned_hashes=banned_hashes,
+    )
+
+    def _render_and_upload(idx_pair: tuple[int, Any, Any]) -> dict[str, Any]:
+        num, concept, src_item = idx_pair
+        graded = grade_image(
+            source=src_item.path,
+            luts_dir=settings.luts_dir,
+            lut_filename=settings.lut_filename,
+            desaturation_factor=settings.desaturation_factor,
+            vignette_strength=settings.vignette_strength,
+            grain_intensity=settings.grain_intensity,
+            output_path=work_dir / "graded" / f"graded_{num:02d}.png",
+            grain_seed=500 + num,
+            color_preset=concept.color_preset,
+        )
+        slide_img = render_slide_image(
+            slide=SlideContent(
+                headline=concept.headline,
+                body="",
+                accent_tag="MINDSET",
+                visual_prompt=concept.visual_prompt,
+            ),
+            visual=graded,
+            settings=settings,
+            post_type="single",
+            slide_index=1,
+            total_slides=1,
+            typography_style="storybook_caps",
+            text_position=concept.text_position,
+        )
+        out_p = work_dir / "slides" / f"sample_{num:02d}.png"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        slide_img.save(out_p, format="PNG", optimize=True)
+
+        slide_keys, slide_urls = [], []
+        if storage is not None:
+            sk, su = storage.upload_slide(out_p, run_id=f"b_{batch_id}_{num:02d}")
+            slide_keys.append(sk)
+            slide_urls.append(su)
+
+        tags_fmt = " ".join(
+            t if t.startswith("#") else f"#{t}" for t in (concept.hashtags or [])[:6]
+        )
+        full_caption = f"{concept.caption.strip()}\n\n{tags_fmt}".strip()
+        return {
+            "index": num,
+            "draft_id": f"{batch_id}_{num:02d}",
+            "post_type": "single",
+            "typography_style": "storybook_caps",
+            "color_preset": concept.color_preset,
+            "text_position": concept.text_position,
+            "topic_title": concept.headline,
+            "caption": full_caption,
+            "is_ai_generated": bool(src_item.is_ai_generated),
+            "slide_urls": slide_urls,
+            "slide_keys": slide_keys,
+            "source_ids": [src_item.source_id],
+            "headlines": [concept.headline],
+            "visual_prompts": [concept.visual_prompt],
+        }
+
+    indexed_inputs = [
+        (i, c, s) for i, (c, s) in enumerate(zip(concepts, sourced_list), start=1)
+    ]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        batch_items = list(pool.map(_render_and_upload, indexed_inputs))
+    batch_items.sort(key=lambda x: x["index"])
+
+    # Clean up any leftover previous unpicked batch blobs
+    old_batch = state.get("active_batch") or {}
+    if old_batch and storage is not None:
+        old_keys = [k for it in (old_batch.get("items") or []) for k in (it.get("slide_keys") or [])]
+        if old_keys:
+            storage.delete_objects(old_keys)
+
+    chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
+    sent_msg_ids: list[int] = []
+    if settings.telegram_bot_token and chat_id:
+        sent_msg_ids = send_indexed_batch(
+            token=settings.telegram_bot_token,
+            chat_id=chat_id,
+            batch_items=batch_items,
+            scheduled_date=scheduled_date,
+        )
+        _schedule_auto_delete(state, chat_id, sent_msg_ids, minutes=30)
+
+    state["active_batch"] = {
+        "batch_id": batch_id,
+        "scheduled_date": scheduled_date,
+        "items": batch_items,
+        "telegram_message_ids": sent_msg_ids,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    state["last_batch_date"] = scheduled_date
+    state["used_image_ids"] = (
+        list(state.get("used_image_ids", [])) + [s.source_id for s in sourced_list]
+    )[-400:]
+    state["recent_headlines"] = (
+        list(state.get("recent_headlines", [])) + [c.headline for c in concepts]
+    )[-300:]
+    if storage is not None:
+        storage.save_state(state)
+    return state["active_batch"]
+
+
 def regenerate_carousel_slide(
     settings: Settings,
     storage: Any,
@@ -460,6 +615,152 @@ def regenerate_carousel_slide(
     return draft
 
 
+def generate_daily_20_batch(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    scheduled_date: str,
+    count: int = 20,
+) -> dict[str, Any]:
+    """
+    Generates `count` (20) indexed single-post samples in parallel, stages them,
+    sends them as numbered Telegram MediaGroups + 1 Selection Dialogue Box.
+    """
+    bot_cfg = state.get("bot_settings") or {}
+    lesson_texts = [
+        f"- {item.get('reason', '')}"
+        for item in state.get("rejection_lessons", [])
+        if item.get("reason")
+    ]
+    concepts = plan_batch_singles(
+        settings=settings,
+        count=count,
+        recent_headlines=state.get("recent_headlines", []),
+        rejection_lessons=lesson_texts or None,
+        winning_patterns=state.get("winning_patterns") or None,
+        niche_override=str(bot_cfg.get("niche") or "") or None,
+    )
+
+    batch_id = uuid.uuid4().hex[:8]
+    work_dir = settings.temp_dir / f"batch_{batch_id}"
+    used_ids = set(state.get("used_image_ids", []))
+    banned_ids = set(state.get("banned_image_ids", []))
+    banned_hashes = set(state.get("banned_image_hashes", []))
+
+    sourced_list = source_visuals_for_slides(
+        prompts=[f"{c.headline} | {c.visual_prompt}" for c in concepts],
+        settings=settings,
+        work_dir=work_dir / "raw",
+        used_ids=used_ids,
+        allow_offline_fallback=True,
+        rejection_lessons=lesson_texts or None,
+        banned_ids=banned_ids,
+        banned_hashes=banned_hashes,
+    )
+
+    def _render_and_upload(idx_pair: tuple[int, Any, Any]) -> dict[str, Any]:
+        num, concept, src_item = idx_pair
+        graded = grade_image(
+            source=src_item.path,
+            luts_dir=settings.luts_dir,
+            lut_filename=settings.lut_filename,
+            desaturation_factor=settings.desaturation_factor,
+            vignette_strength=settings.vignette_strength,
+            grain_intensity=settings.grain_intensity,
+            output_path=work_dir / "graded" / f"graded_{num:02d}.png",
+            grain_seed=500 + num,
+            color_preset=concept.color_preset,
+        )
+        slide_img = render_slide_image(
+            slide=SlideContent(
+                headline=concept.headline,
+                body="",
+                accent_tag="MINDSET",
+                visual_prompt=concept.visual_prompt,
+            ),
+            visual=graded,
+            settings=settings,
+            post_type="single",
+            slide_index=1,
+            total_slides=1,
+            typography_style="storybook_caps",
+            text_position=concept.text_position,
+        )
+        out_p = work_dir / "slides" / f"sample_{num:02d}.png"
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        slide_img.save(out_p, format="PNG", optimize=True)
+
+        slide_keys, slide_urls = [], []
+        if storage is not None:
+            sk, su = storage.upload_slide(out_p, run_id=f"b_{batch_id}_{num:02d}")
+            slide_keys.append(sk)
+            slide_urls.append(su)
+
+        tags_fmt = " ".join(
+            t if t.startswith("#") else f"#{t}" for t in (concept.hashtags or [])[:6]
+        )
+        full_caption = f"{concept.caption.strip()}\n\n{tags_fmt}".strip()
+        return {
+            "index": num,
+            "draft_id": f"{batch_id}_{num:02d}",
+            "post_type": "single",
+            "typography_style": "storybook_caps",
+            "color_preset": concept.color_preset,
+            "text_position": concept.text_position,
+            "topic_title": concept.headline,
+            "caption": full_caption,
+            "is_ai_generated": bool(src_item.is_ai_generated),
+            "slide_urls": slide_urls,
+            "slide_keys": slide_keys,
+            "source_ids": [src_item.source_id],
+            "headlines": [concept.headline],
+            "visual_prompts": [concept.visual_prompt],
+        }
+
+    indexed_inputs = [
+        (i, c, s) for i, (c, s) in enumerate(zip(concepts, sourced_list), start=1)
+    ]
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        batch_items = list(pool.map(_render_and_upload, indexed_inputs))
+    batch_items.sort(key=lambda x: x["index"])
+
+    # Clean up any leftover previous unpicked batch blobs
+    old_batch = state.get("active_batch") or {}
+    if old_batch and storage is not None:
+        old_keys = [k for it in (old_batch.get("items") or []) for k in (it.get("slide_keys") or [])]
+        if old_keys:
+            storage.delete_objects(old_keys)
+
+    chat_id = settings.telegram_chat_id or str(state.get("telegram_chat_id") or "")
+    sent_msg_ids: list[int] = []
+    if settings.telegram_bot_token and chat_id:
+        sent_msg_ids = send_indexed_batch(
+            token=settings.telegram_bot_token,
+            chat_id=chat_id,
+            batch_items=batch_items,
+            scheduled_date=scheduled_date,
+        )
+        _schedule_auto_delete(state, chat_id, sent_msg_ids, minutes=30)
+
+    state["active_batch"] = {
+        "batch_id": batch_id,
+        "scheduled_date": scheduled_date,
+        "items": batch_items,
+        "telegram_message_ids": sent_msg_ids,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    state["last_batch_date"] = scheduled_date
+    state["used_image_ids"] = (
+        list(state.get("used_image_ids", [])) + [s.source_id for s in sourced_list]
+    )[-400:]
+    state["recent_headlines"] = (
+        list(state.get("recent_headlines", [])) + [c.headline for c in concepts]
+    )[-300:]
+    if storage is not None:
+        storage.save_state(state)
+    return state["active_batch"]
+
+
 def _publish_approved_draft(
     settings: Settings,
     storage: Any,
@@ -589,28 +890,20 @@ def execute_autopost(
         if approved_due:
             publish_summary = _publish_approved_draft(settings, storage, state, approved_due[0], active_token)
 
-        has_tomorrow_draft = any(
-            d.get("scheduled_date") == tomorrow_iso
-            and d.get("slot") == target_slot
-            and d.get("status") in {"pending_approval", "approved"}
-            for d in state.get("pending_drafts", [])
-        )
-        queued_draft_id = None
-        if not has_tomorrow_draft:
-            new_draft = create_and_send_draft(
+        queued_batch_count = 0
+        if target_slot == 1 and state.get("last_batch_date") != tomorrow_iso:
+            batch_res = generate_daily_20_batch(
                 settings=settings,
                 storage=storage,
                 state=state,
-                slot=target_slot,
                 scheduled_date=tomorrow_iso,
-                post_type=post_type,
             )
-            queued_draft_id = new_draft["draft_id"]
+            queued_batch_count = len(batch_res.get("items") or [])
 
         return {
             **publish_summary,
             "queued_for_tomorrow": tomorrow_iso,
-            "queued_draft_id": queued_draft_id,
+            "queued_batch_count": queued_batch_count,
         }
 
     # Optional Valorant Photobash Meme Carousel Mode (@peizann-inspired)
@@ -1229,6 +1522,25 @@ async def telegram_webhook(
 
         if ":" in data:
             action, draft_id = data.split(":", 1)
+            if action == "batch" and draft_id == "scrap_all":
+                active_b = state.get("active_batch") or {}
+                items = list(active_b.get("items") or [])
+                if storage is not None and items:
+                    scrap_keys = [k for it in items for k in (it.get("slide_keys") or [])]
+                    if scrap_keys:
+                        storage.delete_objects(scrap_keys)
+                if token and chat_id:
+                    if cq_id:
+                        answer_callback_query(token, cq_id, "Scrapped all 20 drafts!")
+                    to_clean = list(active_b.get("telegram_message_ids") or [])
+                    if msg_id:
+                        to_clean.append(int(msg_id))
+                    _cleanup_ephemeral(token, chat_id, state, extra_ids=to_clean)
+                state["active_batch"] = {}
+                if storage is not None:
+                    storage.save_state(state)
+                return {"ok": True, "status": "batch_scrapped"}
+
             if action == "setup":
                 bot_cfg = dict(state.get("bot_settings") or {})
                 if draft_id == "cycle_format":
@@ -1767,6 +2079,82 @@ async def telegram_webhook(
                 chat_id=chat_id,
             )
 
+        # Handle active 20-sample batch selection (e.g. "2, 5, 11, 18")
+        active_b = state.get("active_batch") or {}
+        batch_items = list(active_b.get("items") or [])
+        if batch_items and text:
+            if text.lower() in {"none", "scrap", "0"}:
+                if storage is not None:
+                    scrap_keys = [k for it in batch_items for k in (it.get("slide_keys") or [])]
+                    if scrap_keys:
+                        storage.delete_objects(scrap_keys)
+                if token and chat_id:
+                    to_clean = list(active_b.get("telegram_message_ids") or [])
+                    if user_msg_id:
+                        to_clean.append(int(user_msg_id))
+                    _cleanup_ephemeral(token, chat_id, state, extra_ids=to_clean)
+                state["active_batch"] = {}
+                if storage is not None:
+                    storage.save_state(state)
+                return {"ok": True, "status": "batch_scrapped"}
+
+            nums = [int(n) for n in re.findall(r"\b\d+\b", text) if 1 <= int(n) <= len(batch_items)]
+            chosen_indices = list(dict.fromkeys(nums))[:4]
+            if chosen_indices:
+                sched_date = str(
+                    active_b.get("scheduled_date")
+                    or (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+                )
+                by_idx = {int(it["index"]): it for it in batch_items}
+                pending = list(state.get("pending_drafts", []))
+                winners = list(state.get("winning_patterns", []))
+                scrap_keys: list[str] = []
+
+                for slot_num, idx_num in enumerate(chosen_indices, start=1):
+                    item = dict(by_idx[idx_num])
+                    item["slot"] = slot_num
+                    item["scheduled_date"] = sched_date
+                    item["status"] = "approved"
+                    pending.append(item)
+                    winners.append(
+                        {
+                            "post_type": "single",
+                            "typography_style": item.get("typography_style"),
+                            "color_preset": item.get("color_preset"),
+                            "text_position": item.get("text_position"),
+                            "headlines": item.get("headlines"),
+                        }
+                    )
+
+                for idx_num, item in by_idx.items():
+                    if idx_num not in chosen_indices:
+                        scrap_keys.extend(list(item.get("slide_keys") or []))
+
+                if storage is not None and scrap_keys:
+                    storage.delete_objects(scrap_keys)
+
+                state["pending_drafts"] = pending[-60:]
+                state["winning_patterns"] = winners[-50:]
+                state["active_batch"] = {}
+
+                if token and chat_id:
+                    to_clean = list(active_b.get("telegram_message_ids") or [])
+                    if user_msg_id:
+                        to_clean.append(int(user_msg_id))
+                    _cleanup_ephemeral(token, chat_id, state, extra_ids=to_clean)
+                    picked_str = ", ".join(f"#{i}" for i in chosen_indices)
+                    r_ok = send_message(
+                        token,
+                        chat_id,
+                        f"✅ Scheduled {picked_str} for {sched_date} (Slots 1–{len(chosen_indices)}) "
+                        f"and scrapped the other {len(batch_items) - len(chosen_indices)} drafts!",
+                        reply_markup=main_menu_keyboard(),
+                    )
+                    _track_ephemeral(state, r_ok, chat_id=chat_id)
+                if storage is not None:
+                    storage.save_state(state)
+                return {"ok": True, "status": "batch_selected", "selected": chosen_indices}
+
     return {"ok": True}
 
 
@@ -1809,3 +2197,30 @@ def send_telegram_samples(
         sent_ids.append(draft["draft_id"])
 
     return {"status": "samples_sent", "count": len(sent_ids), "draft_ids": sent_ids}
+
+
+@app.get("/api/telegram/batch20")
+def trigger_daily_batch20(
+    authorization: str | None = Header(default=None),
+    count: int = Query(default=20, ge=1, le=20),
+) -> dict[str, Any]:
+    """Generates and sends the 20-sample indexed batch + selection dialogue box."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    settings = _apply_bot_settings(settings, state)
+    tomorrow_iso = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+    batch = generate_daily_20_batch(
+        settings=settings,
+        storage=storage,
+        state=state,
+        scheduled_date=tomorrow_iso,
+        count=count,
+    )
+    return {
+        "status": "batch_sent",
+        "batch_id": batch["batch_id"],
+        "count": len(batch.get("items") or []),
+        "scheduled_date": tomorrow_iso,
+    }

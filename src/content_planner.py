@@ -419,3 +419,75 @@ def plan_post(
                 time.sleep(1.5 * (attempt + 1))
 
     raise RuntimeError(f"Gemini content planning failed across fallback models: {last_exc}")
+
+
+class BatchSingleItem(BaseModel):
+    headline: str = Field(min_length=6, max_length=120)
+    visual_prompt: str = Field(min_length=6, max_length=220)
+    color_preset: Literal[
+        "vivid_cinema",
+        "cinematic_warm",
+        "matte_storybook",
+        "monochrome_noir",
+    ] = "vivid_cinema"
+    text_position: Literal["upper_center", "upper_left", "lower_left", "center_float"] = "upper_center"
+    caption: str = Field(min_length=10, max_length=400)
+    hashtags: list[str] = Field(default_factory=lambda: ["#gaming", "#mindset", "#quotes", "#valorant", "#cinema"])
+
+
+class BatchSinglesPackage(BaseModel):
+    items: list[BatchSingleItem] = Field(min_length=1, max_length=24)
+
+
+def plan_batch_singles(
+    settings: Settings,
+    count: int = 20,
+    recent_headlines: list[str] | None = None,
+    rejection_lessons: list[str] | None = None,
+    winning_patterns: list[dict] | None = None,
+    niche_override: str | None = None,
+) -> list[BatchSingleItem]:
+    """Generates `count` distinct single-image game-quote concepts in one fast Gemini call."""
+    if not settings.gemini_api_key:
+        raise ValueError("GEMINI_API_KEY is required for batch planning.")
+
+    active_niche = niche_override or settings.niche_name
+    banned_block = ""
+    if recent_headlines:
+        banned_block = "AVOID REPEATING ANY OF THESE HEADLINES:\n" + json.dumps(recent_headlines[-60:]) + "\n\n"
+    lessons_block = ""
+    if rejection_lessons:
+        lessons_block = "AVOID THESE REJECTED PATTERNS:\n" + json.dumps(rejection_lessons[-15:]) + "\n\n"
+    winners_block = ""
+    if winning_patterns:
+        winners_block = "COMPOUND ON THESE APPROVED WINNERS:\n" + json.dumps(winning_patterns[-8:]) + "\n\n"
+
+    prompt = (
+        f"Generate exactly {count} COMPLETELY DIFFERENT, ultra-sharp Instagram single-post ideas for niche: {active_niche}.\n"
+        f"{banned_block}{lessons_block}{winners_block}"
+        "RULES FOR EVERY ITEM:\n"
+        "- headline: 7 to 14 words MAX, sentence case, emotionally punchy quote tied to cinematic PC/console game atmosphere "
+        "(Valorant, Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, God of War, Sekiro) — ZERO gameplay tips!\n"
+        "- visual_prompt: official AAA 3D cinematic key art / photorealistic atmospheric scene (NO 2D anime fan art, NO sketches, NO text).\n"
+        "- Vary color_preset across 'vivid_cinema', 'cinematic_warm', 'matte_storybook', 'monochrome_noir' and text_position across 'upper_center', 'upper_left', 'lower_left'.\n"
+        "- caption: 1 short lowercase relatable line + 5 lowercase hashtags."
+    )
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    for model_name in ("gemini-3.5-flash", "gemini-3.5-flash-lite", settings.gemini_model):
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=BatchSinglesPackage,
+                    temperature=0.95,
+                ),
+            )
+            parsed = BatchSinglesPackage.model_validate_json(resp.text)
+            if parsed.items:
+                return parsed.items[:count]
+        except Exception as exc:
+            logger.warning("Batch planner failed on %s: %s", model_name, exc)
+    raise RuntimeError("Batch planning failed across Gemini models.")
