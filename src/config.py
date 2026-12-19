@@ -36,6 +36,7 @@ class Settings(BaseModel):
     telegram_access_passkey: str = ""
     telegram_webhook_secret: str = ""
     require_telegram_approval: bool = False
+    autopost_paused: bool = False
 
     # Gemini AI
     gemini_api_key: str = ""
@@ -192,6 +193,8 @@ def load_settings(
         telegram_access_passkey=os.environ.get("TELEGRAM_ACCESS_PASSKEY", "").strip(),
         telegram_webhook_secret=os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip(),
         require_telegram_approval=os.environ.get("REQUIRE_TELEGRAM_APPROVAL", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
+        autopost_paused=os.environ.get("AUTOPOST_PAUSED", "false").strip().lower()
         in {"1", "true", "yes", "on"},
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",

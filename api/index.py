@@ -836,6 +836,9 @@ def execute_autopost(
     mode: str | None = None,
 ) -> dict[str, Any]:
     """Runs the full research -> insights -> grade -> Pillow render -> R2 -> Graph API flow."""
+    if settings.autopost_paused and not dry_run:
+        return {"status": "paused", "slot": slot}
+
     storage = create_storage(settings)
     state = storage.load_state() if storage is not None else default_state()
     settings = _apply_bot_settings(settings, state)
@@ -2207,6 +2210,8 @@ def trigger_daily_batch20(
     """Generates and sends the 20-sample indexed batch + selection dialogue box."""
     settings = load_settings()
     _authorize_cron(authorization, settings, dry_run=False)
+    if settings.autopost_paused:
+        return {"status": "paused"}
     storage = create_storage(settings)
     state = storage.load_state() if storage is not None else default_state()
     settings = _apply_bot_settings(settings, state)
