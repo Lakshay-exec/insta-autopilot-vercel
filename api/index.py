@@ -69,6 +69,13 @@ from src.telegram_bot import (  # noqa: E402
 from src.telegram_brain import handle_chat_message, polish_user_caption  # noqa: E402
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
 from src.tweet_card import render_tweet_carousel  # noqa: E402
+from src.quote_remix import (  # noqa: E402
+    extract_quote_from_pin,
+    fetch_pinterest_quote_pins,
+    generate_character_image,
+    generate_fresh_quote,
+    render_quote_overlay_slide,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1118,6 +1125,98 @@ def execute_autopost(
             "slide_count": len(public_urls),
             "caption": caption,
             "slides": slide_texts,
+            "comment_likes_24h": like_stats,
+        }
+
+    # Generic Pinterest Quote-Remix Mode (exact quote + optional credit + fresh Gemini character image)
+    use_quote_remix = (
+        mode == "quote_remix"
+        or (
+            mode is None
+            and settings.enable_quote_remix
+            and slot is not None
+            and (slot % 2 == 0)
+        )
+    )
+    if use_quote_remix:
+        run_id = uuid.uuid4().hex[:10]
+        work_dir = settings.temp_dir / run_id
+        seen_pins = set(state.get("seen_quote_pin_ids") or [])
+        boards = settings.quote_pinterest_boards or settings.pinterest_boards
+        extracted = None
+        used_pin_id = ""
+        if boards:
+            for pin in fetch_pinterest_quote_pins(boards, seen_ids=seen_pins)[:6]:
+                extracted = extract_quote_from_pin(pin, settings)
+                if extracted is not None:
+                    used_pin_id = pin["id"]
+                    break
+        if extracted is None:
+            extracted = generate_fresh_quote(settings, recent_quotes=state.get("recent_headlines", []))
+
+        bg_path = generate_character_image(extracted.scene_prompt, settings, work_dir / "char_bg.png")
+        final_slide = render_quote_overlay_slide(
+            bg_image_path=bg_path,
+            quote=extracted.quote,
+            credit=extracted.credit,
+            handle=settings.brand_handle,
+            settings=settings,
+            out_path=work_dir / "quote_remix.png",
+        )
+        tags = " ".join(
+            h if h.startswith("#") else f"#{h}"
+            for h in (extracted.hashtags or [])[:6]
+        )
+        caption = f"{extracted.caption.strip()}\n\n{tags}".strip() if tags else extracted.caption.strip()
+        if dry_run:
+            return {
+                "status": "dry_run_complete",
+                "mode": "quote_remix",
+                "quote": extracted.quote,
+                "credit": extracted.credit,
+                "source_pin_id": used_pin_id or None,
+                "caption": caption,
+            }
+        assert storage is not None
+        obj_key, pub_url = storage.upload_slide(final_slide, run_id=run_id)
+        try:
+            pub_res = publish_single_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                image_url=pub_url,
+                caption=caption,
+                is_ai_generated=True,
+            )
+        finally:
+            storage.delete_objects([obj_key])
+        if used_pin_id:
+            state["seen_quote_pin_ids"] = (list(seen_pins) + [used_pin_id])[-400:]
+        state["last_post_at"] = pub_res.published_at
+        state["recent_headlines"] = (list(state.get("recent_headlines", [])) + [extracted.quote])[-120:]
+        published_history = list(state.get("published_posts", []))
+        published_history.append(
+            {
+                "media_id": pub_res.media_id,
+                "post_type": "quote_remix",
+                "slide_count": 1,
+                "topic_title": extracted.quote[:60],
+                "published_at": pub_res.published_at,
+                "slot": slot,
+            }
+        )
+        state["published_posts"] = published_history[-150:]
+        like_stats = _maybe_like_24h_after_publish(settings, state)
+        storage.save_state(state)
+        return {
+            "status": "published",
+            "mode": "quote_remix",
+            "slot": slot,
+            "media_id": pub_res.media_id,
+            "quote": extracted.quote,
+            "credit": extracted.credit,
+            "source_pin_id": used_pin_id or None,
+            "caption": caption,
             "comment_likes_24h": like_stats,
         }
 

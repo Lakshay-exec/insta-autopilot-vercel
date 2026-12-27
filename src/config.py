@@ -70,10 +70,13 @@ class Settings(BaseModel):
     r2_brief_key: str = "private/performance_brief.json"
     r2_slides_prefix: str = "tmp/slides"
 
-    # Post Format & Brand Display (generic; e.g. tweet-card carousels)
+    # Post Format & Brand Display (generic; e.g. tweet-card carousels & Pinterest quote remix)
     display_name: str = ""
     avatar_url: str = ""
+    character_prompt: str = ""
+    quote_pinterest_boards: list[str] = Field(default_factory=list)
     enable_tweet_carousels: bool = False
+    enable_quote_remix: bool = False
     posts_per_day: int = Field(default=4, ge=1, le=12)
 
     # Image Sourcing
@@ -229,7 +232,11 @@ def load_settings(
         image_provider=provider_raw,  # type: ignore[arg-type]
         display_name=os.environ.get("DISPLAY_NAME", "").strip(),
         avatar_url=os.environ.get("AVATAR_URL", "").strip(),
+        character_prompt=os.environ.get("CHARACTER_PROMPT", "").strip(),
+        quote_pinterest_boards=_split_csv(os.environ.get("QUOTE_PINTEREST_BOARDS")),
         enable_tweet_carousels=os.environ.get("ENABLE_TWEET_CAROUSELS", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
+        enable_quote_remix=os.environ.get("ENABLE_QUOTE_REMIX", "false").strip().lower()
         in {"1", "true", "yes", "on"},
         posts_per_day=int(os.environ.get("POSTS_PER_DAY", "4") or "4"),
         pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
