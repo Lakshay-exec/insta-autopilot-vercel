@@ -127,14 +127,14 @@ def extract_quote_from_pin(
 def generate_fresh_quote(settings: Settings, recent_quotes: list[str] | None = None) -> ExtractedQuote:
     """Fallback when no Pinterest quote boards are configured yet (or all pins are seen)."""
     character_hint = settings.character_prompt or settings.brand_persona
-    avoid = (recent_quotes or [])[-20:]
+    avoid = (recent_quotes or [])[-100:]
     prompt = (
         f"Write ONE sharp, original or classic quote for Instagram niche: {settings.niche_name}.\n"
         f"Persona: {settings.brand_persona}\n"
         f"Avoid repeating: {avoid}\n\n"
         "Return strict JSON:\n"
         "- is_quote: true\n"
-        "- quote: concise, timeless 8-22 word quote.\n"
+        "- quote: concise, verified famous quote (8-22 words) from stoic, eastern, or modern philosophy / productivity thinkers — never repeat any quote in the avoid list.\n"
         "- credit: ONLY if quoting a real verified historical/public thinker (e.g. 'Seneca', 'Epictetus'); "
         "otherwise return '' (empty string).\n"
         f"- scene_prompt: cinematic editorial scene matching the quote featuring: {character_hint}. "
