@@ -207,10 +207,14 @@ def render_quote_overlay_slide(
     """Grades the generated character image to 1080x1350 and overlays the exact quote + optional credit."""
     graded_path = out_path.parent / f"{out_path.stem}_graded.png"
     grade_image(
-        source_path=bg_image_path,
+        source=bg_image_path,
+        luts_dir=settings.luts_dir,
+        lut_filename=settings.lut_filename,
+        desaturation_factor=settings.desaturation_factor,
+        vignette_strength=settings.vignette_strength,
+        grain_intensity=settings.grain_intensity,
         output_path=graded_path,
-        preset_name="cinematic_warm",
-        settings=settings,
+        color_preset="cinematic_warm",
     )
     with Image.open(graded_path) as base:
         canvas = base.convert("RGBA")
