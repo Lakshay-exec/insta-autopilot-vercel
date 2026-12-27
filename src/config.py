@@ -70,6 +70,12 @@ class Settings(BaseModel):
     r2_brief_key: str = "private/performance_brief.json"
     r2_slides_prefix: str = "tmp/slides"
 
+    # Post Format & Brand Display (generic; e.g. tweet-card carousels)
+    display_name: str = ""
+    avatar_url: str = ""
+    enable_tweet_carousels: bool = False
+    posts_per_day: int = Field(default=4, ge=1, le=12)
+
     # Image Sourcing
     image_provider: Literal["auto", "pexels", "unsplash", "gemini", "pinterest"] = "auto"
     pexels_api_key: str = ""
@@ -221,6 +227,11 @@ def load_settings(
         or "private/performance_brief.json",
         r2_slides_prefix=os.environ.get("R2_SLIDES_PREFIX", "tmp/slides").strip("/") or "tmp/slides",
         image_provider=provider_raw,  # type: ignore[arg-type]
+        display_name=os.environ.get("DISPLAY_NAME", "").strip(),
+        avatar_url=os.environ.get("AVATAR_URL", "").strip(),
+        enable_tweet_carousels=os.environ.get("ENABLE_TWEET_CAROUSELS", "false").strip().lower()
+        in {"1", "true", "yes", "on"},
+        posts_per_day=int(os.environ.get("POSTS_PER_DAY", "4") or "4"),
         pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
         unsplash_access_key=os.environ.get("UNSPLASH_ACCESS_KEY", "").strip(),
         pinterest_boards=_split_csv(os.environ.get("PINTEREST_BOARDS")),

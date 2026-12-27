@@ -7,23 +7,53 @@
   },
   "schedules": {
     "autopost-slot-1": {
-      "schedule": "30 6 * * *",
+      "schedule": "0 2 * * *",
       "path": "/api/autopost?slot=1",
       "requestMethod": "GET"
     },
     "autopost-slot-2": {
-      "schedule": "0 10 * * *",
+      "schedule": "15 4 * * *",
       "path": "/api/autopost?slot=2",
       "requestMethod": "GET"
     },
     "autopost-slot-3": {
-      "schedule": "0 14 * * *",
+      "schedule": "30 6 * * *",
       "path": "/api/autopost?slot=3",
       "requestMethod": "GET"
     },
     "autopost-slot-4": {
-      "schedule": "0 18 * * *",
+      "schedule": "45 8 * * *",
       "path": "/api/autopost?slot=4",
+      "requestMethod": "GET"
+    },
+    "autopost-slot-5": {
+      "schedule": "0 11 * * *",
+      "path": "/api/autopost?slot=5",
+      "requestMethod": "GET"
+    },
+    "autopost-slot-6": {
+      "schedule": "15 13 * * *",
+      "path": "/api/autopost?slot=6",
+      "requestMethod": "GET"
+    },
+    "autopost-slot-7": {
+      "schedule": "30 15 * * *",
+      "path": "/api/autopost?slot=7",
+      "requestMethod": "GET"
+    },
+    "autopost-slot-8": {
+      "schedule": "45 17 * * *",
+      "path": "/api/autopost?slot=8",
+      "requestMethod": "GET"
+    },
+    "autopost-slot-9": {
+      "schedule": "0 20 * * *",
+      "path": "/api/autopost?slot=9",
+      "requestMethod": "GET"
+    },
+    "autopost-slot-10": {
+      "schedule": "15 22 * * *",
+      "path": "/api/autopost?slot=10",
       "requestMethod": "GET"
     },
     "publish-due-uploads": {

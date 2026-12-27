@@ -68,6 +68,7 @@ from src.telegram_bot import (  # noqa: E402
 )
 from src.telegram_brain import handle_chat_message, polish_user_caption  # noqa: E402
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
+from src.tweet_card import render_tweet_carousel  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -954,12 +955,11 @@ def execute_autopost(
         settings.validate_live_requirements()
 
     bot_cfg = state.get("bot_settings") or {}
-    posts_per_day = int(bot_cfg.get("posts_per_day", 4))
-    if not dry_run and not force:
-        if posts_per_day <= 1 and slot in (2, 3, 4):
-            return {"status": "skipped_daily_limit", "slot": slot, "posts_per_day": posts_per_day}
-        if posts_per_day == 2 and slot in (2, 4):
-            return {"status": "skipped_daily_limit", "slot": slot, "posts_per_day": posts_per_day}
+    posts_per_day = int(bot_cfg.get("posts_per_day") or settings.posts_per_day or 4)
+    if settings.posts_per_day >= posts_per_day:
+        posts_per_day = settings.posts_per_day
+    if not dry_run and not force and slot is not None and slot > posts_per_day:
+        return {"status": "skipped_daily_limit", "slot": slot, "posts_per_day": posts_per_day}
 
     if not dry_run and _cooldown_active(state, settings.min_post_interval_hours, force=force):
         return {"status": "skipped_cooldown", "slot": slot}
@@ -1014,6 +1014,98 @@ def execute_autopost(
             **publish_summary,
             "queued_for_tomorrow": tomorrow_iso,
             "queued_batch_count": queued_batch_count,
+        }
+
+    # Generic Tweet-Card Carousel Mode (enabled via ENABLE_TWEET_CAROUSELS=true or ?mode=tweet_carousel)
+    use_tweet_mode = (
+        mode == "tweet_carousel"
+        or (
+            mode is None
+            and settings.enable_tweet_carousels
+            and slot is not None
+            and (slot % 2 == 1)
+        )
+    )
+    if use_tweet_mode:
+        run_id = uuid.uuid4().hex[:10]
+        slides_out_dir = settings.temp_dir / run_id / "slides"
+        cached_brief = storage.load_performance_brief() if storage is not None else None
+        brief = cached_brief or build_default_brief(settings.niche_name)
+        trends = collect_daily_trends(settings=settings, state=state, allow_network=False)
+        package = plan_post(
+            settings=settings,
+            trends=trends,
+            brief=brief,
+            preferred_post_type="carousel",
+            recent_headlines=state.get("recent_headlines", []),
+            niche_override=settings.niche_name,
+            quality_passes=1,
+        )
+        slide_texts = [s.headline.strip() for s in package.slides if s.headline.strip()][:7]
+        if not slide_texts:
+            slide_texts = [package.topic_title]
+        display = settings.display_name or settings.brand_handle.lstrip("@").split(".")[0].capitalize()
+        rendered_slides = render_tweet_carousel(
+            slides=slide_texts,
+            display_name=display,
+            handle=settings.brand_handle,
+            settings=settings,
+            output_dir=slides_out_dir,
+            avatar_url=settings.avatar_url,
+        )
+        caption = package.formatted_caption()
+        if dry_run:
+            return {
+                "status": "dry_run_complete",
+                "mode": "tweet_carousel",
+                "slide_count": len(rendered_slides),
+                "slides": slide_texts,
+                "caption": caption,
+            }
+        assert storage is not None
+        uploaded_keys: list[str] = []
+        public_urls: list[str] = []
+        try:
+            for sp in rendered_slides:
+                ok, pu = storage.upload_slide(sp, run_id=run_id)
+                uploaded_keys.append(ok)
+                public_urls.append(pu)
+            pub_res = publish_carousel_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                image_urls=public_urls,
+                caption=caption,
+                is_ai_generated=False,
+            )
+        finally:
+            storage.delete_objects(uploaded_keys)
+        state["last_post_at"] = pub_res.published_at
+        state["recent_headlines"] = (list(state.get("recent_headlines", [])) + slide_texts)[-120:]
+        published_history = list(state.get("published_posts", []))
+        published_history.append(
+            {
+                "media_id": pub_res.media_id,
+                "post_type": "tweet_carousel",
+                "slide_count": len(public_urls),
+                "topic_title": package.topic_title,
+                "published_at": pub_res.published_at,
+                "slot": slot,
+            }
+        )
+        state["published_posts"] = published_history[-150:]
+        like_stats = _maybe_like_24h_after_publish(settings, state)
+        storage.save_state(state)
+        return {
+            "status": "published",
+            "mode": "tweet_carousel",
+            "slot": slot,
+            "media_id": pub_res.media_id,
+            "post_type": "carousel",
+            "slide_count": len(public_urls),
+            "caption": caption,
+            "slides": slide_texts,
+            "comment_likes_24h": like_stats,
         }
 
     run_id, work_dir, package, rendered_slides, sourced, _graded = _build_post_artifacts(
