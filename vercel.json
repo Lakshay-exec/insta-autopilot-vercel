@@ -30,6 +30,11 @@
       "schedule": "*/30 * * * *",
       "path": "/api/publish-due",
       "requestMethod": "GET"
+    },
+    "like-comments-24h": {
+      "schedule": "15 * * * *",
+      "path": "/api/like-comments-24h",
+      "requestMethod": "GET"
     }
   }
 }

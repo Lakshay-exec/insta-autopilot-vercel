@@ -2544,13 +2544,18 @@ def publish_due_uploads(
 def trigger_like_comments_24h(
     authorization: str | None = Header(default=None),
     hours: float = Query(default=24.0, ge=1.0, le=168.0),
+    force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """Manually triggers the 24-hour comment-liker sweep across recent posts & Reels."""
+    """Sweeps & likes comments from the past 24h across recent posts & Reels (works even when AUTOPOST_PAUSED=true)."""
     settings = load_settings()
     _authorize_cron(authorization, settings, dry_run=False)
     storage = create_storage(settings)
     state = storage.load_state() if storage is not None else default_state()
     settings = _apply_bot_settings(settings, state)
+    bot_cfg = state.get("bot_settings") or {}
+    enabled = bool(bot_cfg.get("auto_like_comments_24h", settings.auto_like_comments_24h))
+    if not enabled and not force:
+        return {"status": "disabled", "newly_liked": 0}
     stats = like_recent_comments_24h(settings, state, lookback_hours=hours)
     if storage is not None:
         storage.save_state(state)
