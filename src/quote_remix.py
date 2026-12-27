@@ -160,8 +160,60 @@ def generate_fresh_quote(settings: Settings, recent_quotes: list[str] | None = N
     raise RuntimeError("Could not generate quote with Gemini.")
 
 
+def _build_free_dark_editorial_bg(dest_path: Path, width: int = 1080, height: int = 1350) -> Path:
+    """Generates a sleek dark-matte radial spotlight background locally with zero API cost."""
+    import numpy as np
+
+    y, x = np.ogrid[:height, :width]
+    cx, cy = width * 0.5, height * 0.38
+    dist = np.sqrt(((x - cx) / (width * 0.65)) ** 2 + ((y - cy) / (height * 0.65)) ** 2)
+    spot = np.clip(1.0 - dist, 0.0, 1.0) ** 1.8
+    rng = np.random.default_rng()
+    grain = rng.normal(0.0, 3.2, (height, width, 1))
+    base = np.zeros((height, width, 3), dtype=np.float32)
+    base[:, :, 0] = 10.0 + spot * 28.0
+    base[:, :, 1] = 10.0 + spot * 29.0
+    base[:, :, 2] = 12.0 + spot * 34.0
+    arr = np.clip(base + grain, 0, 255).astype(np.uint8)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(arr, mode="RGB").save(dest_path, format="PNG")
+    return dest_path
+
+
+def _fetch_free_moody_bg(query: str, dest_path: Path) -> Path | None:
+    """Fetches a free SFW dark/minimalist photo from Wallhaven (no API key required)."""
+    short_q = " ".join(query.split()[:3]) or "dark minimalist"
+    for q in (short_q, "dark minimalist statue", "black aesthetic"):
+        try:
+            resp = requests.get(
+                "https://wallhaven.cc/api/v1/search",
+                headers=_HEADERS,
+                params={"q": q, "categories": "100", "purity": "100", "sorting": "favorites"},
+                timeout=10,
+            )
+            if not resp.ok:
+                continue
+            items = [it for it in resp.json().get("data", []) if it.get("path")]
+            if not items:
+                continue
+            chosen = random.choice(items[:10])
+            img_resp = requests.get(chosen["path"], headers=_HEADERS, timeout=15)
+            if img_resp.ok:
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                dest_path.write_bytes(img_resp.content)
+                return dest_path
+        except Exception as exc:
+            logger.debug("Free background lookup failed for '%s': %s", q, exc)
+    return None
+
+
 def generate_character_image(scene_prompt: str, settings: Settings, dest_path: Path) -> Path:
-    """Generates a brand-new editorial character image via Gemini image model."""
+    """
+    Tries Gemini image generation first (if billing/quota allows).
+    When on the free tier (429 / limit: 0), automatically falls back to a free
+    dark minimalist editorial photo or locally rendered dark-matte spotlight canvas
+    so posting ALWAYS works at $0/month.
+    """
     character_hint = settings.character_prompt or settings.brand_persona
     full_prompt = (
         f"{scene_prompt}. {character_hint}. "
@@ -169,31 +221,37 @@ def generate_character_image(scene_prompt: str, settings: Settings, dest_path: P
         "3:4 vertical portrait framing with clean dark upper/lower breathing room for text overlay. "
         "STRICT: ZERO text, ZERO letters, ZERO captions, ZERO logos, ZERO watermarks."
     )
-    client = genai.Client(api_key=settings.gemini_api_key)
-    models = list(
-        dict.fromkeys([settings.gemini_imagen_model, "gemini-2.5-flash-image", "gemini-3.1-flash-image"])
-    )
-    last_err: Exception | None = None
-    for model_name in models:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=full_prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["IMAGE"],
-                    image_config=types.ImageConfig(aspect_ratio="3:4"),
-                ),
-            )
-            for part in resp.parts or []:
-                inline = getattr(part, "inline_data", None)
-                if inline is not None and getattr(inline, "data", None):
-                    dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    dest_path.write_bytes(inline.data)
-                    return dest_path
-        except Exception as exc:
-            last_err = exc
-            logger.warning("Gemini image model %s failed: %s", model_name, exc)
-    raise RuntimeError(f"Gemini image generation failed across models: {last_err}")
+    if settings.gemini_api_key:
+        client = genai.Client(api_key=settings.gemini_api_key)
+        models = list(
+            dict.fromkeys([settings.gemini_imagen_model, "gemini-2.5-flash-image", "gemini-3.1-flash-image"])
+        )
+        for model_name in models:
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=full_prompt,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["IMAGE"],
+                        image_config=types.ImageConfig(aspect_ratio="3:4"),
+                    ),
+                )
+                for part in resp.parts or []:
+                    inline = getattr(part, "inline_data", None)
+                    if inline is not None and getattr(inline, "data", None):
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        dest_path.write_bytes(inline.data)
+                        return dest_path
+            except Exception as exc:
+                logger.warning("Gemini image model %s skipped (%s); trying next/free fallback.", model_name, str(exc)[:140])
+
+    # Free fallback 1: Wallhaven dark minimalist photography (zero API key)
+    free_bg = _fetch_free_moody_bg(settings.character_prompt or "dark minimalist", dest_path)
+    if free_bg is not None:
+        return free_bg
+
+    # Free fallback 2: Always-succeeds dark-matte radial spotlight canvas
+    return _build_free_dark_editorial_bg(dest_path)
 
 
 def render_quote_overlay_slide(
