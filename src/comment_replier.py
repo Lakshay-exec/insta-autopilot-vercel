@@ -277,6 +277,12 @@ def like_recent_comments_24h(
     ig_user_id = settings.ig_user_id
     if not (token and ig_user_id):
         return {"status": "skipped", "reason": "missing_ig_credentials", "newly_liked": 0}
+    if getattr(settings, "ig_api_host", "facebook") == "instagram":
+        return {
+            "status": "skipped",
+            "reason": "likes_require_facebook_login_graph_api",
+            "newly_liked": 0,
+        }
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
     own_clean = settings.ig_username.strip().lstrip("@").lower()

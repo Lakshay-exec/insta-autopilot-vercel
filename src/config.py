@@ -51,6 +51,9 @@ class Settings(BaseModel):
     meta_app_secret: str = ""
     auto_refresh_token: bool = False
     graph_api_version: str = "v22.0"
+    # "facebook" (graph.facebook.com, requires FB Page, supports /likes)
+    # "instagram" (graph.instagram.com, zero FB Page needed, skips /likes)
+    ig_api_host: Literal["facebook", "instagram"] = "facebook"
 
     # Automatic 24h Comment Liker (runs after every published Post or Reel)
     auto_like_comments_24h: bool = True
@@ -108,7 +111,8 @@ class Settings(BaseModel):
 
     @property
     def graph_base_url(self) -> str:
-        return f"https://graph.facebook.com/{self.graph_api_version}"
+        host = "graph.instagram.com" if self.ig_api_host == "instagram" else "graph.facebook.com"
+        return f"https://{host}/{self.graph_api_version}"
 
     @property
     def effective_state_bucket(self) -> str:
@@ -198,6 +202,11 @@ def load_settings(
         auto_refresh_token=os.environ.get("AUTO_REFRESH_TOKEN", "false").strip().lower()
         in {"1", "true", "yes", "on"},
         graph_api_version=os.environ.get("GRAPH_API_VERSION", "v22.0").strip() or "v22.0",
+        ig_api_host=(
+            "instagram"
+            if os.environ.get("IG_API_HOST", "facebook").strip().lower() == "instagram"
+            else "facebook"
+        ),
         auto_like_comments_24h=os.environ.get("AUTO_LIKE_COMMENTS_24H", "true").strip().lower()
         in {"1", "true", "yes", "on"},
         blob_read_write_token=os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip(),

@@ -21,7 +21,7 @@ from src.insights import PerformanceBrief
 logger = logging.getLogger(__name__)
 
 _BLOB_API_BASE = "https://blob.vercel-storage.com"
-_BLOB_API_VERSION = "7"
+_BLOB_API_VERSION = "12"
 
 
 def default_state() -> dict[str, Any]:
@@ -131,16 +131,34 @@ class VercelBlobStorage:
     def _put_bytes(self, pathname: str, body: bytes, content_type: str) -> str:
         clean_path = pathname.lstrip("/")
         resp = requests.put(
-            f"{_BLOB_API_BASE}/{clean_path}",
+            _BLOB_API_BASE,
+            params={"pathname": clean_path},
             headers={
                 **self._headers,
                 "x-content-type": content_type,
                 "x-add-random-suffix": "0",
                 "x-allow-overwrite": "1",
+                "x-access": "public",
+                "x-vercel-blob-access": "public",
             },
             data=body,
             timeout=60,
         )
+        if not resp.ok and "private store" in resp.text.lower():
+            resp = requests.put(
+                _BLOB_API_BASE,
+                params={"pathname": clean_path},
+                headers={
+                    **self._headers,
+                    "x-content-type": content_type,
+                    "x-add-random-suffix": "0",
+                    "x-allow-overwrite": "1",
+                    "x-access": "private",
+                    "x-vercel-blob-access": "private",
+                },
+                data=body,
+                timeout=60,
+            )
         resp.raise_for_status()
         return str(resp.json()["url"])
 
