@@ -1045,13 +1045,26 @@ def execute_autopost(
         if not slide_texts:
             slide_texts = [package.topic_title]
         display = settings.display_name or settings.brand_handle.lstrip("@").split(".")[0].capitalize()
+        avatar_url = settings.avatar_url
+        if not avatar_url and active_token and settings.ig_user_id:
+            try:
+                import requests as _req
+                _pic_res = _req.get(
+                    f"{settings.graph_base_url}/{settings.ig_user_id}",
+                    params={"fields": "profile_picture_url", "access_token": active_token},
+                    timeout=10,
+                )
+                if _pic_res.ok:
+                    avatar_url = str(_pic_res.json().get("profile_picture_url") or "")
+            except Exception as _exc:
+                logger.debug("Could not fetch IG profile_picture_url: %s", _exc)
         rendered_slides = render_tweet_carousel(
             slides=slide_texts,
             display_name=display,
             handle=settings.brand_handle,
             settings=settings,
             output_dir=slides_out_dir,
-            avatar_url=settings.avatar_url,
+            avatar_url=avatar_url,
         )
         caption = package.formatted_caption()
         if dry_run:
