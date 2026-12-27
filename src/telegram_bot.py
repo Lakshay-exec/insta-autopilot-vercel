@@ -121,15 +121,38 @@ def set_telegram_webhook(token: str, webhook_url: str, secret_token: str = "") -
     return resp.json()
 
 
+def download_telegram_file(token: str, file_id: str) -> tuple[bytes, str]:
+    """Downloads a user-uploaded photo or video/Reel from Telegram Bot API."""
+    meta_resp = requests.get(
+        _api_url(token, "getFile"),
+        params={"file_id": file_id},
+        timeout=20,
+    )
+    meta_resp.raise_for_status()
+    file_path = str((meta_resp.json().get("result") or {}).get("file_path") or "")
+    if not file_path:
+        raise RuntimeError(f"Telegram getFile returned empty file_path for {file_id}")
+    dl_resp = requests.get(
+        f"https://api.telegram.org/file/bot{token}/{file_path}",
+        timeout=90,
+    )
+    dl_resp.raise_for_status()
+    return dl_resp.content, file_path
+
+
 def main_menu_keyboard() -> dict[str, Any]:
-    """Persistent 3-box Telegram reply keyboard."""
+    """Persistent Telegram reply keyboard."""
     return {
         "keyboard": [
             [
                 {"text": "✨ Generate New"},
                 {"text": "📅 Scheduled Posts"},
+                {"text": "📊 Analytics"},
+            ],
+            [
+                {"text": "❤️ Like 24h Comments"},
                 {"text": "🎯 Fix Carousel Slide"},
-            ]
+            ],
         ],
         "resize_keyboard": True,
         "is_persistent": True,

@@ -146,7 +146,7 @@ def _generate_gemini_imagen(
         return None
     client = genai.Client(api_key=api_key)
     styled_prompt = (
-        f"{prompt}. Editorial gaming photography, moody atmospheric lighting, "
+        f"{prompt}. Editorial photography, moody atmospheric lighting, "
         "no text, no watermark, no typography, high resolution."
     )
     response = client.models.generate_content(
@@ -330,23 +330,13 @@ def _fetch_wallhaven_gaming(
     banned_hashes: set[str] | None = None,
 ) -> SourcedImage | None:
     """
-    Fetches clean SFW high-res PC/console game artwork from Wallhaven and uses
-    Gemini Vision to pick the best candidate matching the slide's text & framing.
+    Fetches clean SFW high-res editorial artwork from Wallhaven based strictly on
+    the dynamic visual query (zero hardcoded games/niches).
     """
     visual_query = query.split("|", 1)[-1].strip()
-    short_query = " ".join(visual_query.split()[:3]) or "valorant"
-    game_queries = [
-        short_query,
-        "valorant",
-        "elden ring",
-        "cyberpunk 2077",
-        "ghost of tsushima",
-        "red dead redemption 2",
-        "god of war",
-        "counter strike",
-        "sekiro",
-    ]
-    for idx_q, q in enumerate(game_queries):
+    short_query = " ".join(visual_query.split()[:3]) or "minimalist aesthetic"
+    search_queries = list(dict.fromkeys([short_query, visual_query]))
+    for idx_q, q in enumerate(search_queries):
         try:
             resp = requests.get(
                 "https://wallhaven.cc/api/v1/search",
@@ -496,8 +486,10 @@ def _fetch_reddit_gaming_visual(
     dest_path: Path,
     exclude_ids: set[str],
 ) -> SourcedImage | None:
-    """Fetches high-res PC/console gaming screenshots & setups from public Reddit JSON."""
-    subreddits = ("VirtualPhotographers", "gamingwallpapers", "battlestations", "VALORANT")
+    """Fetches high-res images from user-configured subreddits via public Reddit JSON."""
+    subreddits = tuple(getattr(settings, "subreddits", None) or ()) if "settings" in globals() else ()
+    if not subreddits:
+        return None
     headers = {"User-Agent": "insta-autopilot-vercel/1.0"}
     for sub in subreddits:
         try:
@@ -744,9 +736,9 @@ def _fetch_mixed_cinematic_candidate(
                 continue
 
     visual_query = query.split("|", 1)[-1].strip()
-    short_query = " ".join(visual_query.split()[:3]) or "valorant"
+    short_query = " ".join(visual_query.split()[:3]) or "minimalist"
     sort_mode = random.choice(["toplist", "favorites", "views", "random"])
-    for q in (short_query, "valorant"):
+    for q in (short_query,):
         if len([c for c in mixed_pool if c.get("_provider") == "wallhaven"]) >= 3:
             break
         try:

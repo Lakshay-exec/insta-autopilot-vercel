@@ -1,4 +1,4 @@
-"""Environment configuration and niche settings loader with validation."""
+"""Environment configuration and generic niche settings loader with validation."""
 
 from __future__ import annotations
 
@@ -26,11 +26,11 @@ class Settings(BaseModel):
     fonts_dir: Path
     temp_dir: Path
 
-    # Vercel Cron & Webhook Auth
+    # Vercel Cron / Schedule & Webhook Auth
     cron_secret: str = ""
     webhook_verify_token: str = ""
 
-    # Telegram Approval Bot (24h pre-post review + rejection feedback loop)
+    # Telegram Control Bot (conversational setup, uploads, approval queue, analytics)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_access_passkey: str = ""
@@ -38,12 +38,12 @@ class Settings(BaseModel):
     require_telegram_approval: bool = False
     autopost_paused: bool = False
 
-    # Gemini AI
+    # Gemini AI (BYO Key)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.8-flash"
-    gemini_imagen_model: str = "gemini-nano-banana-3"
+    gemini_model: str = "gemini-3.1-flash-lite"
+    gemini_imagen_model: str = "imagen-3.0-generate-002"
 
-    # Meta / Instagram Graph API v22.0
+    # Meta / Instagram Graph API
     ig_access_token: str = ""
     ig_user_id: str = ""
     ig_username: str = ""
@@ -51,6 +51,9 @@ class Settings(BaseModel):
     meta_app_secret: str = ""
     auto_refresh_token: bool = False
     graph_api_version: str = "v22.0"
+
+    # Automatic 24h Comment Liker (runs after every published Post or Reel)
+    auto_like_comments_24h: bool = True
 
     # Vercel Blob (zero-card default) or Cloudflare R2
     blob_read_write_token: str = ""
@@ -70,12 +73,11 @@ class Settings(BaseModel):
     unsplash_access_key: str = ""
     pinterest_boards: list[str] = Field(default_factory=list)
 
-    # Niche & Creative Strategy
-    niche_name: str = "Story-Worthy Life Quotes, Mindset & Relatable Thoughts with Cinematic Gaming Aesthetics"
-    brand_handle: str = "@acebymistake"
+    # Generic Niche & Creative Strategy (override via Telegram chat or env vars)
+    niche_name: str = "Creator Content"
+    brand_handle: str = "@yourhandle"
     brand_persona: str = (
-        "Authentic, sharp voice writing short real-life quotes, self-belief thoughts, "
-        "and relatable truths people repost to Instagram Stories—paired with cinematic PC/console game art."
+        "An authentic, concise creator sharing valuable, relatable posts tailored to their audience."
     )
     rss_feeds: list[str] = Field(default_factory=list)
     subreddits: list[str] = Field(default_factory=list)
@@ -83,7 +85,7 @@ class Settings(BaseModel):
 
     # Visual Finishing
     lut_filename: str = ""
-    desaturation_factor: float = Field(default=1.06, ge=0.0, le=1.5)
+    desaturation_factor: float = Field(default=1.0, ge=0.0, le=1.5)
     vignette_strength: float = Field(default=0.22, ge=0.0, le=1.0)
     grain_intensity: float = Field(default=0.014, ge=0.0, le=0.2)
     min_post_interval_hours: float = Field(default=3.5, ge=0.0, le=168.0)
@@ -102,7 +104,7 @@ class Settings(BaseModel):
         cleaned = value.strip()
         if cleaned and not cleaned.startswith("@"):
             return f"@{cleaned}"
-        return cleaned or "@insta.autopilot"
+        return cleaned or "@yourhandle"
 
     @property
     def graph_base_url(self) -> str:
@@ -131,7 +133,6 @@ class Settings(BaseModel):
         return self.has_blob_credentials() or self.has_r2_credentials()
 
     def validate_live_requirements(self) -> None:
-        """Validates all required environment variables before a live publish."""
         missing: list[str] = []
         if not self.gemini_api_key:
             missing.append("GEMINI_API_KEY")
@@ -161,24 +162,12 @@ def load_settings(
     root = (project_root or Path(__file__).resolve().parent.parent).resolve()
     temp_base = Path(os.environ.get("TEMP_DIR") or tempfile.gettempdir()) / "insta_autopilot"
 
-    default_seeds = [
-        "Quiet confidence when nobody sees your progress yet",
-        "Outgrowing people who only knew the old version of you",
-        "Late night thoughts about becoming who you promised yourself",
-        "Acting like your dream life is already yours",
-        "Peace hits different when you stop explaining yourself",
-        "Relatable truths about loyalty, patience, and starting over",
-        "Delusional self-belief until reality catches up",
-        "Dry-humor thoughts about overthinking everything",
-    ]
-    default_subreddits = ["VALORANT", "pcgaming", "gaming", "cs2"]
-
     provider_raw = os.environ.get("IMAGE_PROVIDER", "auto").strip().lower()
     if provider_raw not in {"auto", "pexels", "unsplash", "gemini", "pinterest"}:
         provider_raw = "auto"
 
     ig_username = os.environ.get("IG_USERNAME", "").strip().lstrip("@")
-    default_handle = f"@{ig_username}" if ig_username else "@insta.autopilot"
+    default_handle = f"@{ig_username}" if ig_username else "@yourhandle"
 
     return Settings(
         project_root=root,
@@ -197,9 +186,10 @@ def load_settings(
         autopost_paused=os.environ.get("AUTOPOST_PAUSED", "false").strip().lower()
         in {"1", "true", "yes", "on"},
         gemini_api_key=os.environ.get("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
-        gemini_imagen_model=os.environ.get("GEMINI_IMAGEN_MODEL", "gemini-nano-banana-3").strip()
-        or "gemini-nano-banana-3",
+        gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+        or "gemini-3.1-flash-lite",
+        gemini_imagen_model=os.environ.get("GEMINI_IMAGEN_MODEL", "imagen-3.0-generate-002").strip()
+        or "imagen-3.0-generate-002",
         ig_access_token=os.environ.get("IG_ACCESS_TOKEN", "").strip(),
         ig_user_id=os.environ.get("IG_USER_ID", "").strip(),
         ig_username=ig_username,
@@ -208,6 +198,8 @@ def load_settings(
         auto_refresh_token=os.environ.get("AUTO_REFRESH_TOKEN", "false").strip().lower()
         in {"1", "true", "yes", "on"},
         graph_api_version=os.environ.get("GRAPH_API_VERSION", "v22.0").strip() or "v22.0",
+        auto_like_comments_24h=os.environ.get("AUTO_LIKE_COMMENTS_24H", "true").strip().lower()
+        in {"1", "true", "yes", "on"},
         blob_read_write_token=os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip(),
         r2_account_id=os.environ.get("R2_ACCOUNT_ID", "").strip(),
         r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
@@ -223,21 +215,17 @@ def load_settings(
         pexels_api_key=os.environ.get("PEXELS_API_KEY", "").strip(),
         unsplash_access_key=os.environ.get("UNSPLASH_ACCESS_KEY", "").strip(),
         pinterest_boards=_split_csv(os.environ.get("PINTEREST_BOARDS")),
-        niche_name=os.environ.get(
-            "NICHE_NAME",
-            "Story-Worthy Life Quotes, Mindset & Relatable Thoughts with Cinematic Gaming Aesthetics",
-        ).strip(),
+        niche_name=os.environ.get("NICHE_NAME", "Creator Content").strip() or "Creator Content",
         brand_handle=os.environ.get("BRAND_HANDLE", default_handle).strip(),
         brand_persona=os.environ.get(
             "BRAND_PERSONA",
-            "Authentic, sharp voice writing short real-life quotes, self-belief thoughts, "
-            "and relatable truths people repost to Instagram Stories—paired with cinematic PC/console game art.",
+            "An authentic, concise creator sharing valuable, relatable posts tailored to their audience.",
         ).strip(),
         rss_feeds=_split_csv(os.environ.get("RSS_FEEDS")),
-        subreddits=_split_csv(os.environ.get("SUBREDDITS")) or default_subreddits,
-        topic_seeds=_split_csv(os.environ.get("TOPIC_SEEDS")) or default_seeds,
+        subreddits=_split_csv(os.environ.get("SUBREDDITS")),
+        topic_seeds=_split_csv(os.environ.get("TOPIC_SEEDS")),
         lut_filename=os.environ.get("LUT_FILENAME", "").strip(),
-        desaturation_factor=float(os.environ.get("DESATURATION_FACTOR", "1.06")),
+        desaturation_factor=float(os.environ.get("DESATURATION_FACTOR", "1.0")),
         vignette_strength=float(os.environ.get("VIGNETTE_STRENGTH", "0.22")),
         grain_intensity=float(os.environ.get("GRAIN_INTENSITY", "0.014")),
         min_post_interval_hours=float(os.environ.get("MIN_POST_INTERVAL_HOURS", "3.5")),

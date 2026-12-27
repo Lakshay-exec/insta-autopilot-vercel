@@ -281,12 +281,12 @@ def plan_post(
 
     target_type = preferred_post_type or choose_post_type(brief)
     slide_guidance = (
-        "Generate exactly 1 punchy, story-worthy gaming quote, 2 AM thought, or relatable ranked/duo truth.\n"
+        "Generate exactly 1 punchy, story-worthy thought, quote, or sharp insight tailored to the account niche.\n"
         "- headline: 7 to 14 words MAX, sentence case, hits instantly like a viral quote.\n"
         "- body: MUST be empty string ''."
         if target_type == "single"
-        else "Generate 5 to 6 cohesive carousel slides (viral quote/relatable gaming series style).\n"
-        "- Each slide's headline MUST be 7 to 14 words MAX in natural sentence case (a single 2-3 line punchy thought/quote/relatable gaming truth).\n"
+        else "Generate 5 to 6 cohesive carousel slides tailored to the account niche.\n"
+        "- Each slide's headline MUST be 7 to 14 words MAX in natural sentence case (a crisp 2-3 line thought or insight).\n"
         "- Each slide's body MUST be empty string '' so the typography stays ultra-clean and uncluttered."
     )
     trend_payload = [
@@ -352,27 +352,17 @@ def plan_post(
         f"{theme_instruction}"
         f"{style_override}"
         f"- Make this post noticeably sharper, more emotionally resonant, and more save/story-share worthy than the previous one.\n"
-        f"- Write short, story-worthy REAL-LIFE quotes, self-belief thoughts, loyalty/growth truths, or dry-humor relatable life lines that people screenshot and add to their Instagram Story. Set post_type='{target_type}'.\n"
-        "- STRICT RULE: Do NOT write gameplay tips, 'how to play/aim/win rounds', or gaming lectures! The visuals are cinematic PC/console games (Valorant, Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, God of War, Sekiro), while the TEXT is about real life, mindset, ambition, feelings, and relatable human moments.\n"
-        "- BANNED CLICHES: Never use 'one last game', '2 AM', '3 AM', 'composure wins rounds', 'aim training', or robotic self-help buzzwords.\n"
-        "- Tone & Voice (study these exact examples):\n"
-        "  * 'Be so delusional that failure doesn't change your destiny.'\n"
-        "  * 'You didn't come this far just to stay the same person.'\n"
-        "  * 'Peace gets loud once you stop explaining yourself to people.'\n"
-        "  * 'Act like the life you want is already waiting for you.'\n"
+        f"- Write short, story-worthy posts matched strictly to the niche '{active_niche}' and persona '{settings.brand_persona}'. Set post_type='{target_type}'.\n"
+        "- Avoid generic motivational cliches, filler buzzwords, or robotic AI phrasing.\n"
         f"- {slide_guidance}\n"
         "- accent_tag: 1-2 short uppercase words.\n"
-        "- typography_style: DEFAULT to 'storybook_caps' (hand-lettered ALL-CAPS aesthetic) as our signature look; "
-        "only switch to 'editorial_serif', 'poetic_italic', 'bold_modern', 'cinematic_display', or 'minimal_mono' "
-        "when a specific post mood clearly demands it.\n"
-        "- color_preset: MUST match the mood ('vivid_cinema', 'cinematic_warm', 'matte_storybook', or 'monochrome_noir').\n"
-        "- text_position: vary across 'upper_center', 'upper_left', 'lower_left', 'center_float' to fit the mood.\n"
-        "- visual_prompt: MUST name a specific iconic PC/console game scene with NO text in image. "
-        "CRITICAL CAROUSEL COHESION RULE: If post_type='carousel', pick ONE single game/aesthetic world "
-        "(e.g. ONLY Valorant, OR ONLY Cyberpunk 2077, OR ONLY Elden Ring, OR ONLY Ghost of Tsushima, OR ONLY Red Dead Redemption 2) "
-        "and keep EVERY slide's visual_prompt AND topic locked to that SAME single niche/world—NEVER mix different games or unrelated topics in one carousel.\n"
-        "- caption: 1 short, real lowercase line or relatable thought (no 'tag your duo' spam).\n"
-        "- Include 5-7 relevant lowercase hashtags starting with #."
+        "- typography_style: DEFAULT to 'storybook_caps' unless another preset fits the mood better ('editorial_serif', 'poetic_italic', 'bold_modern', 'cinematic_display', 'minimal_mono').\n"
+        "- color_preset: match the mood ('vivid_cinema', 'cinematic_warm', 'matte_storybook', or 'monochrome_noir').\n"
+        "- text_position: vary across 'upper_center', 'upper_left', 'lower_left', 'center_float'.\n"
+        "- visual_prompt: describe a clean, cohesive editorial image matching the niche with NO text inside the image. "
+        "CRITICAL CAROUSEL COHESION RULE: If post_type='carousel', lock ALL slides to one consistent visual aesthetic and topic.\n"
+        "- caption: 1 short, authentic line tailored to the audience.\n"
+        "- Include 3-6 relevant lowercase hashtags starting with #."
     )
 
     client = genai.Client(api_key=settings.gemini_api_key)
@@ -427,7 +417,7 @@ class BatchSingleItem(BaseModel):
     color_preset: str = "vivid_cinema"
     text_position: str = "upper_center"
     caption: str
-    hashtags: list[str] = Field(default_factory=lambda: ["#gaming", "#mindset", "#quotes", "#valorant", "#cinema"])
+    hashtags: list[str] = Field(default_factory=list)
 
 
 class BatchSinglesPackage(BaseModel):
@@ -461,9 +451,8 @@ def plan_batch_singles(
         f"Generate exactly {count} COMPLETELY DIFFERENT, ultra-sharp Instagram single-post ideas for niche: {active_niche}.\n"
         f"{banned_block}{lessons_block}{winners_block}"
         "RULES FOR EVERY ITEM:\n"
-        "- headline: 7 to 14 words MAX, sentence case, emotionally punchy quote tied to cinematic PC/console game atmosphere "
-        "(Valorant, Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, God of War, Sekiro) — ZERO gameplay tips!\n"
-        "- visual_prompt: official AAA 3D cinematic key art / photorealistic atmospheric scene (NO 2D anime fan art, NO sketches, NO text).\n"
+        "- headline: 7 to 14 words MAX, sentence case, sharp and memorable for the account niche.\n"
+        "- visual_prompt: clean, high-resolution, photorealistic editorial scene matching the niche (NO text inside image).\n"
         "- Vary color_preset across 'vivid_cinema', 'cinematic_warm', 'matte_storybook', 'monochrome_noir' and text_position across 'upper_center', 'upper_left', 'lower_left'.\n"
         "- caption: 1 short lowercase relatable line + 5 lowercase hashtags."
     )

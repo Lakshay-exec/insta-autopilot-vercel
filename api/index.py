@@ -22,7 +22,11 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from src.color_grade import GradedVisual, grade_image  # noqa: E402
-from src.comment_replier import handle_webhook_comments, verify_meta_signature  # noqa: E402
+from src.comment_replier import (  # noqa: E402
+    handle_webhook_comments,
+    like_recent_comments_24h,
+    verify_meta_signature,
+)
 from src.config import Settings, load_settings  # noqa: E402
 from src.content_planner import (  # noqa: E402
     PostPackage,
@@ -32,11 +36,17 @@ from src.content_planner import (  # noqa: E402
     plan_post,
 )
 from src.image_sourcing import compute_image_dhash, source_visuals_for_slides  # noqa: E402
-from src.insights import PerformanceBrief, audit_performance, build_default_brief  # noqa: E402
+from src.insights import (  # noqa: E402
+    PerformanceBrief,
+    audit_performance,
+    build_default_brief,
+    pick_best_posting_time,
+)
 from src.publisher import (  # noqa: E402
     auto_refresh_ig_token,
     get_active_ig_token,
     publish_carousel_post,
+    publish_reel_post,
     publish_single_post,
     resolve_instagram_user_id,
 )
@@ -46,6 +56,7 @@ from src.telegram_bot import (  # noqa: E402
     SAMPLE_STYLE_MATRIX,
     answer_callback_query,
     delete_messages,
+    download_telegram_file,
     edit_message_reply_markup,
     edit_message_text,
     main_menu_keyboard,
@@ -55,8 +66,8 @@ from src.telegram_bot import (  # noqa: E402
     setup_menu_keyboard,
     slide_picker_keyboard,
 )
+from src.telegram_brain import handle_chat_message, polish_user_caption  # noqa: E402
 from src.trends import collect_daily_trends, record_topic_in_state  # noqa: E402
-from src.valorant_meme import plan_valorant_meme, render_valorant_meme_carousel  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -96,11 +107,21 @@ def _cooldown_active(state: dict[str, Any], min_interval_hours: float, force: bo
 
 
 def _apply_bot_settings(settings: Settings, state: dict[str, Any]) -> Settings:
-    """Merges in-bot user configuration (niche, IG creds) into runtime Settings."""
+    """Merges in-bot user configuration (learned from Telegram chat / /setup) into runtime Settings."""
     bot_cfg = state.get("bot_settings") or {}
     updates: dict[str, Any] = {}
     if bot_cfg.get("niche"):
         updates["niche_name"] = str(bot_cfg["niche"]).strip()
+    if bot_cfg.get("persona"):
+        updates["brand_persona"] = str(bot_cfg["persona"]).strip()
+    if isinstance(bot_cfg.get("subreddits"), list) and bot_cfg["subreddits"]:
+        updates["subreddits"] = [str(s).strip() for s in bot_cfg["subreddits"] if str(s).strip()]
+    if isinstance(bot_cfg.get("rss_feeds"), list) and bot_cfg["rss_feeds"]:
+        updates["rss_feeds"] = [str(u).strip() for u in bot_cfg["rss_feeds"] if str(u).strip()]
+    if isinstance(bot_cfg.get("topic_seeds"), list) and bot_cfg["topic_seeds"]:
+        updates["topic_seeds"] = [str(t).strip() for t in bot_cfg["topic_seeds"] if str(t).strip()]
+    if "auto_like_comments_24h" in bot_cfg:
+        updates["auto_like_comments_24h"] = bool(bot_cfg["auto_like_comments_24h"])
     if bot_cfg.get("ig_user_id") and not settings.ig_user_id:
         updates["ig_user_id"] = str(bot_cfg["ig_user_id"]).strip()
     if bot_cfg.get("ig_username") and not settings.ig_username:
@@ -113,20 +134,104 @@ def _apply_bot_settings(settings: Settings, state: dict[str, Any]) -> Settings:
 
 
 def _slot_theme(slot: int | None, theme: str | None) -> str | None:
-    if theme is not None:
-        return theme
-    if slot in (1, 3):
-        return (
-            "Real-life story-worthy mindset, self-belief, loyalty, or relatable life quotes "
-            "(ZERO gameplay tips or gaming lectures) paired with vibrant cinematic Valorant artwork."
-        )
-    if slot in (2, 4):
-        return (
-            "Real-life story-worthy mindset, ambition, peace, or relatable life quotes "
-            "(ZERO gameplay tips or gaming lectures). Pick ONE single game world for the entire post/carousel "
-            "(choose ONE of: Elden Ring, Cyberpunk 2077, Red Dead Redemption 2, Ghost of Tsushima, or God of War — do NOT mix games)."
-        )
-    return None
+    """Generic slot theme passthrough — zero hardcoded niche topics."""
+    return theme
+
+
+def _maybe_like_24h_after_publish(settings: Settings, state: dict[str, Any]) -> dict[str, Any]:
+    """Automatically likes every comment from the past 24h whenever a post or Reel publishes."""
+    bot_cfg = state.get("bot_settings") or {}
+    enabled = bool(bot_cfg.get("auto_like_comments_24h", settings.auto_like_comments_24h))
+    if not enabled or not settings.has_ig_credentials():
+        return {"status": "disabled_or_unconfigured", "newly_liked": 0}
+    try:
+        return like_recent_comments_24h(settings, state, lookback_hours=24.0)
+    except Exception as exc:
+        logger.warning("24h auto-comment-liker sweep failed: %s", exc)
+        return {"status": "error", "reason": str(exc), "newly_liked": 0}
+
+
+def _publish_scheduled_upload(
+    settings: Settings,
+    storage: Any,
+    state: dict[str, Any],
+    upload: dict[str, Any],
+    active_token: str,
+) -> dict[str, Any]:
+    """Publishes a user-uploaded photo or Reel from Telegram and runs the 24h comment liker."""
+    media_url = str(upload.get("media_url") or "")
+    if not media_url:
+        raise ValueError(f"Scheduled upload {upload.get('upload_id')} missing media_url.")
+    caption = str(upload.get("caption") or "").strip()
+    media_type = str(upload.get("media_type") or "photo").lower()
+    try:
+        if media_type == "reel":
+            pub_res = publish_reel_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                video_url=media_url,
+                caption=caption,
+                is_ai_generated=False,
+            )
+        else:
+            pub_res = publish_single_post(
+                ig_user_id=settings.ig_user_id,
+                token=active_token,
+                graph_base_url=settings.graph_base_url,
+                image_url=media_url,
+                caption=caption,
+                is_ai_generated=False,
+            )
+    finally:
+        if storage is not None and upload.get("media_key"):
+            storage.delete_objects([str(upload["media_key"])])
+
+    state["last_post_at"] = pub_res.published_at
+    history = list(state.get("published_posts") or [])
+    history.append(
+        {
+            "media_id": pub_res.media_id,
+            "post_type": pub_res.post_type,
+            "slide_count": 1,
+            "topic_title": caption[:60] or "Manual upload",
+            "published_at": pub_res.published_at,
+            "source": "telegram_upload",
+        }
+    )
+    state["published_posts"] = history[-150:]
+    state["scheduled_uploads"] = [
+        u for u in state.get("scheduled_uploads", []) if u.get("upload_id") != upload.get("upload_id")
+    ]
+    like_stats = _maybe_like_24h_after_publish(settings, state)
+    if storage is not None:
+        storage.save_state(state)
+    return {
+        "status": "published",
+        "upload_id": upload.get("upload_id"),
+        "media_id": pub_res.media_id,
+        "post_type": pub_res.post_type,
+        "comment_likes_24h": like_stats,
+    }
+
+
+def _format_insights_text(brief: PerformanceBrief) -> str:
+    hours_str = ", ".join(f"{h:02d}:00" for h in (brief.best_hours_utc or [13, 16, 18, 20]))
+    fmt_str = (
+        ", ".join(f"{k}: {v:.4f}" for k, v in brief.format_scores.items())
+        if brief.format_scores
+        else "Gathering data..."
+    )
+    hooks = "\n".join(f"• {h}" for h in brief.winning_hooks[:3]) or "• Post more to calibrate hooks"
+    tips = "\n".join(f"• {t}" for t in brief.best_caption_tips[:3]) or "• Keep opening lines crisp"
+    return (
+        f"📊 **Instagram Analytics** ({brief.posts_analyzed} posts & Reels analyzed)\n"
+        f"• Avg score: `{brief.avg_distribution_score:.4f}`\n"
+        f"• Best posting hours (UTC): `{hours_str}`\n"
+        f"• Format scores: {fmt_str}\n\n"
+        f"**Winning Hooks:**\n{hooks}\n\n"
+        f"**Caption Tips:**\n{tips}"
+    )
 
 
 def _build_post_artifacts(
@@ -813,6 +918,7 @@ def _publish_approved_draft(
     state["pending_drafts"] = [
         d for d in state.get("pending_drafts", []) if d.get("draft_id") != draft.get("draft_id")
     ]
+    like_stats = _maybe_like_24h_after_publish(settings, state)
     if storage is not None:
         storage.save_state(state)
     return {
@@ -822,6 +928,7 @@ def _publish_approved_draft(
         "media_id": pub_result.media_id,
         "post_type": pub_result.post_type,
         "slide_count": pub_result.slide_count,
+        "comment_likes_24h": like_stats,
     }
 
 
@@ -868,7 +975,7 @@ def execute_autopost(
         )
 
     # 24h Pre-Publish Telegram Approval Mode
-    if settings.require_telegram_approval and not dry_run and mode != "valorant_meme":
+    if settings.require_telegram_approval and not dry_run:
         assert storage is not None
         today_iso = datetime.now(timezone.utc).date().isoformat()
         tomorrow_iso = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
@@ -907,47 +1014,6 @@ def execute_autopost(
             **publish_summary,
             "queued_for_tomorrow": tomorrow_iso,
             "queued_batch_count": queued_batch_count,
-        }
-
-    # Optional Valorant Photobash Meme Carousel Mode (@peizann-inspired)
-    if mode == "valorant_meme":
-        run_id = uuid.uuid4().hex[:10]
-        slides_out_dir = settings.temp_dir / run_id / "slides"
-        meme_plan = plan_valorant_meme(settings)
-        rendered_slides = render_valorant_meme_carousel(meme_plan, settings, slides_out_dir)
-        caption = f"{meme_plan.caption.strip()}\n\n{' '.join(meme_plan.hashtags)}"
-        if dry_run:
-            return {
-                "status": "dry_run_complete",
-                "mode": "valorant_meme",
-                "slides": [str(p) for p in rendered_slides],
-            }
-        assert storage is not None
-        uploaded_keys: list[str] = []
-        public_urls: list[str] = []
-        try:
-            for sp in rendered_slides:
-                ok, pu = storage.upload_slide(sp, run_id=run_id)
-                uploaded_keys.append(ok)
-                public_urls.append(pu)
-            pub_res = publish_carousel_post(
-                ig_user_id=settings.ig_user_id,
-                token=active_token,
-                graph_base_url=settings.graph_base_url,
-                image_urls=public_urls,
-                caption=caption,
-                is_ai_generated=False,
-            )
-        finally:
-            storage.delete_objects(uploaded_keys)
-        state["last_post_at"] = pub_res.published_at
-        storage.save_state(state)
-        return {
-            "status": "published",
-            "mode": "valorant_meme",
-            "media_id": pub_res.media_id,
-            "post_type": "carousel",
-            "slide_count": 3,
         }
 
     run_id, work_dir, package, rendered_slides, sourced, _graded = _build_post_artifacts(
@@ -1026,6 +1092,7 @@ def execute_autopost(
         }
     )
     state["published_posts"] = published_history[-100:]
+    like_stats = _maybe_like_24h_after_publish(settings, state)
     storage.save_state(state)
 
     return {
@@ -1033,6 +1100,7 @@ def execute_autopost(
         "slot": slot,
         "media_id": pub_result.media_id,
         "post_type": pub_result.post_type,
+        "comment_likes_24h": like_stats,
         "slide_count": pub_result.slide_count,
     }
 
@@ -1430,7 +1498,7 @@ def _handle_specific_rejection(
         post_type=str(draft.get("post_type", "single")),  # type: ignore[arg-type]
         slides=slides,
         caption=str(draft.get("caption", "Refined draft for your feed.")).ljust(20),
-        hashtags=["#gaming", "#mindset", "#quotes", "#aesthetic", "#cinema"],
+        hashtags=list(draft.get("hashtags") or []),
         typography_style=str(draft.get("typography_style", "storybook_caps")),  # type: ignore[arg-type]
         color_preset=str(draft.get("color_preset", "vivid_cinema")),  # type: ignore[arg-type]
         text_position=str(draft.get("text_position", "upper_center")),  # type: ignore[arg-type]
@@ -1569,7 +1637,7 @@ async def telegram_webhook(
                         r_n = send_message(
                             token,
                             chat_id,
-                            "🎯 Reply with your niche & vibe (e.g. 'Cinematic Valorant & Elden Ring quotes about mindset'):",
+                            "🎯 Reply with your niche & vibe (or just chat naturally about what posts you want):",
                         )
                         _track_ephemeral(state, r_n)
                         if storage is not None:
@@ -1725,6 +1793,82 @@ async def telegram_webhook(
                     storage.save_state(state)
                 return {"ok": True, "status": "approved", "draft_id": draft_id}
 
+            if action in {"upload_pub", "upload_polish", "upload_cancel"}:
+                uploads = list(state.get("scheduled_uploads") or [])
+                u_target = next((u for u in uploads if u.get("upload_id") == draft_id), None)
+                if u_target is None:
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Upload no longer in queue.")
+                    return {"ok": True, "status": "upload_not_found"}
+
+                if action == "upload_cancel":
+                    if storage is not None and u_target.get("media_key"):
+                        storage.delete_objects([str(u_target["media_key"])])
+                    state["scheduled_uploads"] = [u for u in uploads if u.get("upload_id") != draft_id]
+                    if storage is not None:
+                        storage.save_state(state)
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Cancelled & deleted.")
+                    if token and chat_id and msg_id:
+                        edit_message_text(token, chat_id, int(msg_id), f"🗑️ Cancelled upload `{draft_id}`.")
+                    return {"ok": True, "status": "upload_cancelled"}
+
+                if action == "upload_polish":
+                    brief = storage.load_performance_brief() if storage is not None else None
+                    polished = polish_user_caption(
+                        settings=settings,
+                        bot_settings=dict(state.get("bot_settings") or {}),
+                        brief=brief,
+                        raw_caption=str(u_target.get("caption") or ""),
+                        media_type=str(u_target.get("media_type") or "post"),
+                    )
+                    u_target["caption"] = polished
+                    if storage is not None:
+                        storage.save_state(state)
+                    if token and cq_id:
+                        answer_callback_query(token, cq_id, "Caption polished with analytics!")
+                    if token and chat_id and msg_id:
+                        edit_message_text(
+                            token,
+                            chat_id,
+                            int(msg_id),
+                            f"✨ Polished caption for `{draft_id}` ({u_target.get('media_type', 'post').upper()})\n"
+                            f"Scheduled: `{u_target.get('scheduled_at')}`\n\n{polished}",
+                            reply_markup={
+                                "inline_keyboard": [
+                                    [
+                                        {"text": "🚀 Publish Now", "callback_data": f"upload_pub:{draft_id}"},
+                                        {"text": "🔄 Re-Polish", "callback_data": f"upload_polish:{draft_id}"},
+                                    ],
+                                    [{"text": "🗑️ Cancel", "callback_data": f"upload_cancel:{draft_id}"}],
+                                ]
+                            },
+                        )
+                    return {"ok": True, "status": "upload_polished", "upload_id": draft_id}
+
+                # action == "upload_pub"
+                if token and cq_id:
+                    answer_callback_query(token, cq_id, "Publishing now...")
+                active_token = get_active_ig_token(settings, state)
+                resolved_ig_id = resolve_instagram_user_id(
+                    settings.ig_user_id, active_token, settings.graph_base_url
+                )
+                pub_settings = settings.model_copy(
+                    update={"ig_user_id": resolved_ig_id, "ig_access_token": active_token}
+                )
+                pub_res = _publish_scheduled_upload(pub_settings, storage, state, u_target, active_token)
+                liked_n = (pub_res.get("comment_likes_24h") or {}).get("newly_liked", 0)
+                if token and chat_id and msg_id:
+                    edit_message_text(
+                        token,
+                        chat_id,
+                        int(msg_id),
+                        f"✅ Published `{draft_id}` ({pub_res['post_type'].upper()})!\n"
+                        f"Media ID: `{pub_res['media_id']}`\n"
+                        f"❤️ Auto-liked `{liked_n}` comments from past 24h.",
+                    )
+                return {"ok": True, **pub_res}
+
             if action == "skipreason":
                 if token:
                     if cq_id:
@@ -1846,6 +1990,143 @@ async def telegram_webhook(
 
         settings = _apply_bot_settings(settings, state)
         bot_cfg = dict(state.get("bot_settings") or {})
+
+        # Handle user-uploaded Photo or Video/Reel -> stage & schedule at analytics best time!
+        upload_file_id = ""
+        upload_media_type = ""
+        upload_ext = "jpg"
+        upload_mime = "image/jpeg"
+        if msg.get("video"):
+            vid = msg["video"]
+            upload_file_id = str(vid.get("file_id") or "")
+            upload_media_type = "reel"
+            upload_ext = "mp4"
+            upload_mime = str(vid.get("mime_type") or "video/mp4")
+        elif msg.get("photo"):
+            photos = msg["photo"]
+            if isinstance(photos, list) and photos:
+                upload_file_id = str(photos[-1].get("file_id") or "")
+                upload_media_type = "photo"
+                upload_ext = "jpg"
+                upload_mime = "image/jpeg"
+        elif msg.get("document"):
+            doc = msg["document"]
+            d_mime = str(doc.get("mime_type") or "").lower()
+            if d_mime.startswith("video/"):
+                upload_file_id = str(doc.get("file_id") or "")
+                upload_media_type = "reel"
+                upload_ext = "mp4"
+                upload_mime = d_mime
+            elif d_mime.startswith("image/"):
+                upload_file_id = str(doc.get("file_id") or "")
+                upload_media_type = "photo"
+                upload_ext = "png" if "png" in d_mime else "jpg"
+                upload_mime = d_mime
+
+        if upload_file_id and token and chat_id:
+            if storage is None:
+                send_message(
+                    token,
+                    chat_id,
+                    "⚠️ Attach Vercel Blob (or R2) storage to stage & schedule uploaded posts/Reels.",
+                    reply_markup=main_menu_keyboard(),
+                )
+                return {"ok": True, "status": "storage_missing"}
+            raw_caption = str(msg.get("caption") or "").strip()
+            try:
+                file_bytes, _fp = download_telegram_file(token, upload_file_id)
+                upload_id = uuid.uuid4().hex[:8]
+                obj_key, pub_url = storage.upload_bytes(
+                    f"uploads/{upload_id}.{upload_ext}",
+                    file_bytes,
+                    upload_mime,
+                )
+                brief = storage.load_performance_brief()
+                if brief is None and settings.has_ig_credentials():
+                    brief = audit_performance(settings)
+                    storage.save_performance_brief(brief)
+                occupied = [
+                    str(u.get("scheduled_at") or "")
+                    for u in state.get("scheduled_uploads", [])
+                    if u.get("status") == "scheduled"
+                ]
+                scheduled_at = pick_best_posting_time(brief, existing_scheduled_isos=occupied)
+                final_caption = raw_caption
+                if not final_caption and settings.gemini_api_key:
+                    final_caption = polish_user_caption(
+                        settings=settings,
+                        bot_settings=bot_cfg,
+                        brief=brief,
+                        raw_caption="",
+                        media_type=upload_media_type,
+                    )
+                entry = {
+                    "upload_id": upload_id,
+                    "media_type": upload_media_type,
+                    "media_key": obj_key,
+                    "media_url": pub_url,
+                    "caption": final_caption,
+                    "scheduled_at": scheduled_at,
+                    "status": "scheduled",
+                }
+                uploads = list(state.get("scheduled_uploads") or [])
+                uploads.append(entry)
+                state["scheduled_uploads"] = uploads[-60:]
+                storage.save_state(state)
+
+                send_message(
+                    token,
+                    chat_id,
+                    f"📅 Queued your **{upload_media_type.upper()}** (`{upload_id}`)\n"
+                    f"Best time selected from analytics: `{scheduled_at}`\n\n"
+                    f"Caption:\n{final_caption or '(empty)'}",
+                    reply_markup={
+                        "inline_keyboard": [
+                            [
+                                {"text": "🚀 Publish Now", "callback_data": f"upload_pub:{upload_id}"},
+                                {"text": "✨ Polish Caption", "callback_data": f"upload_polish:{upload_id}"},
+                            ],
+                            [{"text": "🗑️ Cancel", "callback_data": f"upload_cancel:{upload_id}"}],
+                        ]
+                    },
+                )
+                return {"ok": True, "status": "upload_scheduled", "upload_id": upload_id, "scheduled_at": scheduled_at}
+            except Exception as exc:
+                logger.error("Upload scheduling failed: %s", exc)
+                send_message(token, chat_id, f"⚠️ Could not stage upload: {str(exc)[:220]}")
+                return {"ok": True, "status": "upload_failed"}
+
+        # Quick button: Analytics & Best Times
+        if text in {"📊 Analytics", "/insights"}:
+            if token and chat_id:
+                brief = None
+                if storage is not None:
+                    brief = storage.load_performance_brief()
+                if settings.has_ig_credentials():
+                    brief = audit_performance(settings, previous_brief=brief)
+                    if storage is not None:
+                        storage.save_performance_brief(brief)
+                brief = brief or build_default_brief(settings.niche_name)
+                send_message(token, chat_id, _format_insights_text(brief), reply_markup=main_menu_keyboard())
+            return {"ok": True, "status": "insights_sent"}
+
+        # Quick button: Manual 24h Comment Liker Sweep
+        if text in {"❤️ Like 24h Comments", "/like24h"}:
+            if token and chat_id:
+                stats = like_recent_comments_24h(settings, state, lookback_hours=24.0)
+                if storage is not None:
+                    storage.save_state(state)
+                send_message(
+                    token,
+                    chat_id,
+                    f"❤️ 24h Comment Liker complete!\n"
+                    f"• Scanned media: `{stats.get('scanned_media', 0)}`\n"
+                    f"• Newly liked: `{stats.get('newly_liked', 0)}`\n"
+                    f"• Already liked: `{stats.get('skipped_already_liked', 0)}`\n"
+                    f"• Errors: `{stats.get('errors', 0)}`",
+                    reply_markup=main_menu_keyboard(),
+                )
+            return {"ok": True, "status": "comments_liked"}
 
         # Handle /setup command & in-bot setup wizard steps
         if text == "/setup":
@@ -2158,7 +2439,140 @@ async def telegram_webhook(
                     storage.save_state(state)
                 return {"ok": True, "status": "batch_selected", "selected": chosen_indices}
 
+        # Conversational Gemini Setup & Strategy Brain for natural text messages
+        if text and not text.startswith("/"):
+            brief = storage.load_performance_brief() if storage is not None else None
+            history = list(state.get("chat_history") or [])
+            brain = handle_chat_message(
+                user_text=text,
+                settings=settings,
+                bot_settings=bot_cfg,
+                brief=brief,
+                chat_history=history,
+            )
+            patch_dict = {
+                k: v for k, v in brain.settings_updates.model_dump().items() if v is not None
+            }
+            if patch_dict:
+                bot_cfg.update(patch_dict)
+                state["bot_settings"] = bot_cfg
+            history.append({"role": "user", "text": text[:300]})
+            history.append({"role": "bot", "text": brain.reply[:400]})
+            state["chat_history"] = history[-16:]
+            if storage is not None:
+                storage.save_state(state)
+            if token and chat_id:
+                send_message(token, chat_id, brain.reply, reply_markup=main_menu_keyboard())
+                if brain.action == "show_insights":
+                    b_now = audit_performance(settings, previous_brief=brief) if settings.has_ig_credentials() else (brief or build_default_brief(settings.niche_name))
+                    if storage is not None:
+                        storage.save_performance_brief(b_now)
+                    send_message(token, chat_id, _format_insights_text(b_now), reply_markup=main_menu_keyboard())
+                elif brain.action == "like_24h":
+                    st = like_recent_comments_24h(settings, state, lookback_hours=24.0)
+                    if storage is not None:
+                        storage.save_state(state)
+                    send_message(
+                        token,
+                        chat_id,
+                        f"❤️ Liked `{st.get('newly_liked', 0)}` comments from the past 24h (scanned {st.get('scanned_media', 0)} posts/Reels).",
+                        reply_markup=main_menu_keyboard(),
+                    )
+                elif brain.action == "show_queue":
+                    up_n = len(state.get("scheduled_uploads") or [])
+                    dr_n = len([d for d in state.get("pending_drafts", []) if d.get("status") in {"approved", "pending_approval"}])
+                    send_message(
+                        token,
+                        chat_id,
+                        f"📅 Queue: `{up_n}` uploaded photo/Reel(s) + `{dr_n}` AI draft(s).",
+                        reply_markup=main_menu_keyboard(),
+                    )
+            return {
+                "ok": True,
+                "status": "chat_replied",
+                "updated_fields": list(patch_dict.keys()),
+                "action": brain.action,
+            }
+
     return {"ok": True}
+
+
+@app.get("/api/publish-due")
+@app.post("/api/publish-due")
+def publish_due_uploads(
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Publishes any user-uploaded photos/Reels whose optimal scheduled_at timestamp has arrived."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    if settings.autopost_paused:
+        return {"status": "paused", "published": 0}
+    storage = create_storage(settings)
+    if storage is None:
+        return {"status": "no_storage", "published": 0}
+    state = storage.load_state()
+    settings = _apply_bot_settings(settings, state)
+    active_token = get_active_ig_token(settings, state)
+    if not (active_token and settings.ig_user_id):
+        return {"status": "missing_ig_credentials", "published": 0}
+    resolved_ig_id = resolve_instagram_user_id(settings.ig_user_id, active_token, settings.graph_base_url)
+    settings = settings.model_copy(update={"ig_user_id": resolved_ig_id, "ig_access_token": active_token})
+
+    now_utc = datetime.now(timezone.utc)
+    due = []
+    for u in list(state.get("scheduled_uploads") or []):
+        if u.get("status") != "scheduled":
+            continue
+        raw_dt = str(u.get("scheduled_at") or "")
+        try:
+            dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if dt <= now_utc:
+                due.append(u)
+        except ValueError:
+            continue
+
+    results = []
+    for u in due[:2]:  # Stay well within serverless timeout per invocation
+        results.append(_publish_scheduled_upload(settings, storage, state, u, active_token))
+    return {"status": "ok", "published": len(results), "results": results}
+
+
+@app.get("/api/like-comments-24h")
+@app.post("/api/like-comments-24h")
+def trigger_like_comments_24h(
+    authorization: str | None = Header(default=None),
+    hours: float = Query(default=24.0, ge=1.0, le=168.0),
+) -> dict[str, Any]:
+    """Manually triggers the 24-hour comment-liker sweep across recent posts & Reels."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    settings = _apply_bot_settings(settings, state)
+    stats = like_recent_comments_24h(settings, state, lookback_hours=hours)
+    if storage is not None:
+        storage.save_state(state)
+    return stats
+
+
+@app.get("/api/insights")
+def get_insights_endpoint(
+    authorization: str | None = Header(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    """Runs Feed + Reel analytics audit (including best UTC hours & caption tips)."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    storage = create_storage(settings)
+    state = storage.load_state() if storage is not None else default_state()
+    settings = _apply_bot_settings(settings, state)
+    prev = storage.load_performance_brief() if storage is not None else None
+    brief = audit_performance(settings, previous_brief=prev, limit=limit)
+    if storage is not None:
+        storage.save_performance_brief(brief)
+    return brief.model_dump()
 
 
 @app.get("/api/telegram/send-samples")

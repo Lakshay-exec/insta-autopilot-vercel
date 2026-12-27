@@ -5,22 +5,31 @@
       "maxDuration": 300
     }
   },
-  "crons": [
-    {
+  "schedules": {
+    "autopost-slot-1": {
+      "schedule": "30 6 * * *",
       "path": "/api/autopost?slot=1",
-      "schedule": "30 6 * * *"
+      "requestMethod": "GET"
     },
-    {
+    "autopost-slot-2": {
+      "schedule": "0 10 * * *",
       "path": "/api/autopost?slot=2",
-      "schedule": "0 10 * * *"
+      "requestMethod": "GET"
     },
-    {
+    "autopost-slot-3": {
+      "schedule": "0 14 * * *",
       "path": "/api/autopost?slot=3",
-      "schedule": "0 14 * * *"
+      "requestMethod": "GET"
     },
-    {
+    "autopost-slot-4": {
+      "schedule": "0 18 * * *",
       "path": "/api/autopost?slot=4",
-      "schedule": "0 18 * * *"
+      "requestMethod": "GET"
+    },
+    "publish-due-uploads": {
+      "schedule": "*/30 * * * *",
+      "path": "/api/publish-due",
+      "requestMethod": "GET"
     }
-  ]
+  }
 }

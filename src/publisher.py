@@ -239,3 +239,36 @@ def publish_carousel_post(
         slide_count=len(image_urls),
         published_at=datetime.now(timezone.utc).isoformat(),
     )
+
+
+def publish_reel_post(
+    ig_user_id: str,
+    token: str,
+    graph_base_url: str,
+    video_url: str,
+    caption: str,
+    share_to_feed: bool = True,
+    is_ai_generated: bool = False,
+) -> PublishResult:
+    """Publishes an Instagram Reel via official Graph API (media_type=REELS)."""
+    container_id = _create_media_container(
+        ig_user_id,
+        token,
+        graph_base_url,
+        {
+            "media_type": "REELS",
+            "video_url": video_url,
+            "caption": caption,
+            "share_to_feed": "true" if share_to_feed else "false",
+            "is_ai_generated": "true" if is_ai_generated else "false",
+        },
+    )
+    wait_for_container_finished(container_id, token, graph_base_url, timeout_seconds=240, poll_interval=4.0)
+    media_id = _publish_container(ig_user_id, container_id, token, graph_base_url)
+    return PublishResult(
+        media_id=media_id,
+        container_id=container_id,
+        post_type="reel",
+        slide_count=1,
+        published_at=datetime.now(timezone.utc).isoformat(),
+    )

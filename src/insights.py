@@ -1,10 +1,11 @@
-"""Instagram Graph API v22.0 media/insights fetcher and Gemini performance auditor."""
+"""Instagram Graph API media/insights fetcher (Feed + Reels), best-time picker, and Gemini auditor."""
 
 from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -20,9 +21,9 @@ logger = logging.getLogger(__name__)
 class FormatRatio(BaseModel):
     """Recommended content format split between single-image and carousel posts."""
 
-    single: float = Field(default=0.20, ge=0.0)
-    carousel: float = Field(default=0.80, ge=0.0)
-    rationale: str = Field(default="5-6 slide carousels drive stronger saves, story shares, and reach.")
+    single: float = Field(default=0.40, ge=0.0)
+    carousel: float = Field(default=0.60, ge=0.0)
+    rationale: str = Field(default="Balance single posts and multi-slide carousels based on saves and shares.")
 
     @model_validator(mode="after")
     def _normalize_split(self) -> "FormatRatio":
@@ -37,29 +38,31 @@ class FormatRatio(BaseModel):
 
 
 class PerformanceBrief(BaseModel):
-    """Structured strategic audit output persisted in private R2 storage."""
+    """Structured strategic audit output persisted in private Blob/R2 storage."""
 
-    generated_at: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
+    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     posts_analyzed: int = Field(default=0, ge=0)
     avg_distribution_score: float = Field(default=0.0, ge=0.0)
     top_performing_topics: list[str] = Field(default_factory=list)
     winning_hooks: list[str] = Field(default_factory=list)
     weak_patterns_to_avoid: list[str] = Field(default_factory=list)
     last_post_mistake_diagnosis: str = Field(
-        default="Previous posts were too generic; sharpen emotional specificity and visual contrast."
+        default="Sharpen the opening hook and keep captions concise with a clear prompt."
     )
+    best_hours_utc: list[int] = Field(default_factory=lambda: [13, 16, 18, 20])
+    format_scores: dict[str, float] = Field(default_factory=dict)
+    best_caption_tips: list[str] = Field(default_factory=list)
     recommended_format_ratio: FormatRatio = Field(default_factory=FormatRatio)
 
 
 class MediaMetricRecord(BaseModel):
-    """Normalized metrics and weighted score for a single Instagram feed post."""
+    """Normalized metrics and weighted score for any Instagram post or Reel."""
 
     media_id: str
-    post_format: str
+    post_format: str  # single | carousel | reel
     caption: str
     timestamp: str = ""
+    hour_utc: int | None = None
     permalink: str = ""
     reach: int = 0
     views: int = 0
@@ -69,23 +72,34 @@ class MediaMetricRecord(BaseModel):
     distribution_score: float = 0.0
 
 
-def compute_distribution_score(
-    saved: int,
-    shares: int,
-    comments: int,
-    reach: int,
-) -> float:
+def compute_distribution_score(saved: int, shares: int, comments: int, reach: int) -> float:
     """Weighted distribution score: (saved * 3 + shares * 2 + comments) / max(reach, 1)."""
     return round((saved * 3 + shares * 2 + comments) / max(reach, 1), 6)
+
+
+def _extract_hour_utc(raw_ts: str | None) -> int | None:
+    if not raw_ts:
+        return None
+    s = raw_ts.strip()
+    if len(s) >= 5 and s[-5] in {"+", "-"} and s[-3] != ":":
+        s = f"{s[:-2]}:{s[-2:]}"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).hour
+    except ValueError:
+        return None
 
 
 def fetch_recent_media(
     ig_user_id: str,
     access_token: str,
     graph_base_url: str,
-    limit: int = 12,
+    limit: int = 20,
+    include_reels: bool = True,
 ) -> list[dict[str, Any]]:
-    """Queries GET /{ig-user-id}/media on Graph API v22.0 and filters out Reels/Videos."""
+    """Queries GET /{ig-user-id}/media on Graph API (includes Feed posts & Reels by default)."""
     url = f"{graph_base_url}/{ig_user_id}/media"
     params = {
         "fields": "id,caption,media_type,media_product_type,timestamp,permalink,comments_count",
@@ -98,14 +112,15 @@ def fetch_recent_media(
             f"Graph API GET /{ig_user_id}/media failed (HTTP {resp.status_code}): {resp.text[:300]}"
         )
 
-    feed_items: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
     for item in resp.json().get("data", []):
-        product_type = (item.get("media_product_type") or "").upper()
-        media_type = (item.get("media_type") or "").upper()
-        if product_type == "REELS" or media_type in {"VIDEO", "REELS"}:
-            continue
-        feed_items.append(item)
-    return feed_items
+        if not include_reels:
+            product_type = (item.get("media_product_type") or "").upper()
+            media_type = (item.get("media_type") or "").upper()
+            if product_type == "REELS" or media_type in {"VIDEO", "REELS"}:
+                continue
+        items.append(item)
+    return items
 
 
 def _parse_insights_payload(payload: dict[str, Any]) -> dict[str, int]:
@@ -126,7 +141,6 @@ def fetch_media_insights(
     graph_base_url: str,
     fallback_comments: int = 0,
 ) -> dict[str, int]:
-    """Queries GET /{media-id}/insights for reach, views, saved, shares, and comments."""
     url = f"{graph_base_url}/{media_id}/insights"
     desired = ["reach", "views", "saved", "shares", "comments"]
     metrics: dict[str, int] = {m: 0 for m in desired}
@@ -158,8 +172,11 @@ def fetch_media_insights(
     return metrics
 
 
-def collect_media_records(settings: Settings, limit: int = 12) -> list[MediaMetricRecord]:
-    """Collects recent feed posts and computes weighted distribution scores."""
+def collect_media_records(
+    settings: Settings,
+    limit: int = 20,
+    include_reels: bool = True,
+) -> list[MediaMetricRecord]:
     if not settings.has_ig_credentials():
         return []
 
@@ -168,6 +185,7 @@ def collect_media_records(settings: Settings, limit: int = 12) -> list[MediaMetr
         access_token=settings.ig_access_token,
         graph_base_url=settings.graph_base_url,
         limit=limit,
+        include_reels=include_reels,
     )
 
     records: list[MediaMetricRecord] = []
@@ -188,14 +206,23 @@ def collect_media_records(settings: Settings, limit: int = 12) -> list[MediaMetr
             comments=insights["comments"],
             reach=insights["reach"],
         )
+        product_type = (item.get("media_product_type") or "").upper()
         media_type = (item.get("media_type") or "IMAGE").upper()
-        post_format = "carousel" if media_type == "CAROUSEL_ALBUM" else "single"
+        if product_type == "REELS" or media_type in {"VIDEO", "REELS"}:
+            post_format = "reel"
+        elif media_type == "CAROUSEL_ALBUM":
+            post_format = "carousel"
+        else:
+            post_format = "single"
+
+        ts_raw = item.get("timestamp") or ""
         records.append(
             MediaMetricRecord(
                 media_id=media_id,
                 post_format=post_format,
                 caption=(item.get("caption") or "").strip(),
-                timestamp=item.get("timestamp") or "",
+                timestamp=ts_raw,
+                hour_utc=_extract_hour_utc(ts_raw),
                 permalink=item.get("permalink") or "",
                 reach=insights["reach"],
                 views=insights["views"],
@@ -208,24 +235,95 @@ def collect_media_records(settings: Settings, limit: int = 12) -> list[MediaMetr
     return records
 
 
+def compute_best_hours_and_formats(
+    records: list[MediaMetricRecord],
+) -> tuple[list[int], dict[str, float]]:
+    """Computes average distribution score by UTC hour and by format (single/carousel/reel)."""
+    by_hour: dict[int, list[float]] = defaultdict(list)
+    by_fmt: dict[str, list[float]] = defaultdict(list)
+    for r in records:
+        if r.hour_utc is not None:
+            by_hour[r.hour_utc].append(r.distribution_score)
+        by_fmt[r.post_format].append(r.distribution_score)
+
+    ranked_hours = sorted(
+        by_hour.keys(),
+        key=lambda h: (sum(by_hour[h]) / max(len(by_hour[h]), 1), len(by_hour[h])),
+        reverse=True,
+    )[:4]
+    if not ranked_hours:
+        ranked_hours = [13, 16, 18, 20]
+
+    format_scores = {
+        fmt: round(sum(scores) / max(len(scores), 1), 6)
+        for fmt, scores in by_fmt.items()
+    }
+    return ranked_hours, format_scores
+
+
+def pick_best_posting_time(
+    brief: PerformanceBrief | None,
+    existing_scheduled_isos: list[str] | None = None,
+    now_utc: datetime | None = None,
+    min_lead_minutes: int = 30,
+    min_gap_hours: float = 2.0,
+) -> str:
+    """
+    Picks the next optimal UTC ISO timestamp from brief.best_hours_utc,
+    avoiding collisions within `min_gap_hours` of already-scheduled posts.
+    """
+    base = now_utc or datetime.now(timezone.utc)
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+
+    hours = sorted({h % 24 for h in ((brief.best_hours_utc if brief else None) or [13, 16, 18, 20])})
+    occupied: list[datetime] = []
+    for raw in existing_scheduled_isos or []:
+        dt = _parse_iso_dt(raw)
+        if dt is not None:
+            occupied.append(dt)
+
+    earliest = base + timedelta(minutes=min_lead_minutes)
+    for day_offset in range(0, 14):
+        day = (base + timedelta(days=day_offset)).date()
+        for hour in hours:
+            candidate = datetime(day.year, day.month, day.day, hour, 0, tzinfo=timezone.utc)
+            if candidate < earliest:
+                continue
+            if all(abs((candidate - occ).total_seconds()) >= min_gap_hours * 3600 for occ in occupied):
+                return candidate.isoformat()
+    return (base + timedelta(hours=2)).replace(minute=0, second=0, microsecond=0).isoformat()
+
+
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 def build_default_brief(niche_name: str) -> PerformanceBrief:
-    """Neutral baseline brief used before historical Instagram Insights exist."""
     return PerformanceBrief(
         posts_analyzed=0,
         avg_distribution_score=0.0,
-        top_performing_topics=[f"Foundational frameworks in {niche_name}"],
+        top_performing_topics=[f"High-retention themes in {niche_name}"],
         winning_hooks=[
-            "Contrarian single-sentence observation",
-            "Specific numbered breakdown with clear takeaway",
+            "Direct single-sentence opening hook",
+            "Specific, relatable observation with a subtle question or prompt",
         ],
         weak_patterns_to_avoid=[
-            "Generic motivational platitudes",
-            "Vague captions without a clear save or share prompt",
+            "Generic filler captions",
+            "Overstuffed hashtag blocks",
         ],
+        best_hours_utc=[13, 16, 18, 20],
+        best_caption_tips=["Lead with the strongest line in the first 100 characters."],
         recommended_format_ratio=FormatRatio(
-            single=0.20,
-            carousel=0.80,
-            rationale="Prioritize 5-6 slide gaming carousels for story shares and saves.",
+            single=0.40,
+            carousel=0.60,
+            rationale="Default balanced split until account-specific Instagram Insights accumulate.",
         ),
     )
 
@@ -233,11 +331,11 @@ def build_default_brief(niche_name: str) -> PerformanceBrief:
 def audit_performance(
     settings: Settings,
     previous_brief: PerformanceBrief | None = None,
-    limit: int = 12,
+    limit: int = 20,
 ) -> PerformanceBrief:
-    """Fetches Instagram Insights, scores posts, and runs Gemini 2.5 Flash audit."""
+    """Fetches Feed + Reel Insights, scores posts & hours, and runs Gemini audit."""
     try:
-        records = collect_media_records(settings, limit=limit)
+        records = collect_media_records(settings, limit=limit, include_reels=True)
     except Exception as exc:
         logger.warning("Could not fetch Instagram Insights (%s). Using cached/default brief.", exc)
         return previous_brief or build_default_brief(settings.niche_name)
@@ -246,12 +344,20 @@ def audit_performance(
         return previous_brief or build_default_brief(settings.niche_name)
 
     avg_score = round(sum(r.distribution_score for r in records) / max(len(records), 1), 6)
+    best_hours, format_scores = compute_best_hours_and_formats(records)
+
     if not settings.gemini_api_key:
-        return previous_brief or build_default_brief(settings.niche_name)
+        brief = previous_brief or build_default_brief(settings.niche_name)
+        brief.posts_analyzed = len(records)
+        brief.avg_distribution_score = avg_score
+        brief.best_hours_utc = best_hours
+        brief.format_scores = format_scores
+        return brief
 
     summary_rows = [
         {
             "format": r.post_format,
+            "hour_utc": r.hour_utc,
             "score": r.distribution_score,
             "reach": r.reach,
             "views": r.views,
@@ -264,12 +370,19 @@ def audit_performance(
     ]
 
     prompt = (
-        f"You are an Instagram editorial strategist auditing performance for: {settings.niche_name}.\n"
+        f"You are an Instagram growth strategist auditing performance for: {settings.niche_name}.\n"
         "Distribution score = (saved * 3 + shares * 2 + comments) / max(reach, 1).\n"
-        f"Recent non-Reels posts:\n{json.dumps(summary_rows, indent=2)}\n\n"
-        "Return strict JSON summarizing 3-5 top_performing_topics, 3-5 winning_hooks, "
-        "3-5 weak_patterns_to_avoid, last_post_mistake_diagnosis (specifically explain what mistake caused the lowest-scoring recent post to underperform and how the next post must fix it), "
-        "and recommended_format_ratio (single vs carousel summing to 1.0)."
+        f"Recent posts & Reels:\n{json.dumps(summary_rows, indent=2)}\n"
+        f"Data-computed best UTC hours: {best_hours}\n"
+        f"Average score by format: {format_scores}\n\n"
+        "Return strict JSON summarizing:\n"
+        "- top_performing_topics (3-5)\n"
+        "- winning_hooks (3-5)\n"
+        "- weak_patterns_to_avoid (3-5)\n"
+        "- best_caption_tips (3-5 concrete tips based on what captions worked)\n"
+        "- last_post_mistake_diagnosis (why the lowest-scoring recent post underperformed & how to fix it)\n"
+        "- best_hours_utc (use the top 4 UTC hours)\n"
+        "- recommended_format_ratio (single vs carousel summing to 1.0)."
     )
 
     try:
@@ -283,12 +396,18 @@ def audit_performance(
                 temperature=0.3,
             ),
         )
-
         brief = PerformanceBrief.model_validate_json(response.text)
         brief.generated_at = datetime.now(timezone.utc).isoformat()
         brief.posts_analyzed = len(records)
         brief.avg_distribution_score = avg_score
+        brief.best_hours_utc = best_hours
+        brief.format_scores = format_scores
         return brief
     except Exception as exc:
-        logger.warning("Gemini Insights audit failed (%s); using cached/default brief.", exc)
-        return previous_brief or build_default_brief(settings.niche_name)
+        logger.warning("Gemini Insights audit failed (%s); using computed metrics fallback.", exc)
+        brief = previous_brief or build_default_brief(settings.niche_name)
+        brief.posts_analyzed = len(records)
+        brief.avg_distribution_score = avg_score
+        brief.best_hours_utc = best_hours
+        brief.format_scores = format_scores
+        return brief

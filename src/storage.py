@@ -1,4 +1,4 @@
-"""Object storage backends (Vercel Blob or Cloudflare R2) for slide staging and state sync."""
+"""Object storage backends (Vercel Blob or Cloudflare R2) for media staging and state sync."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ _BLOB_API_VERSION = "7"
 
 
 def default_state() -> dict[str, Any]:
-    """Initial empty runtime state structure."""
+    """Initial empty, niche-neutral runtime state structure."""
     return {
         "active_ig_token": "",
         "last_post_at": "",
@@ -38,8 +38,11 @@ def default_state() -> dict[str, Any]:
         "banned_image_hashes": [],
         "published_posts": [],
         "replied_comment_ids": [],
+        "liked_comment_ids": [],
         "telegram_chat_id": "",
         "pending_drafts": [],
+        "scheduled_uploads": [],
+        "chat_history": [],
         "active_batch": {},
         "last_batch_date": "",
         "awaiting_rejection_draft_id": "",
@@ -51,10 +54,18 @@ def default_state() -> dict[str, Any]:
         "winning_patterns": [],
         "compounding_stats": {"approved_count": 0, "rejected_count": 0, "iteration": 0},
         "bot_settings": {
-            "niche": "Cinematic PC & console game quotes (Valorant, Elden Ring, Cyberpunk 2077, RDR2, Ghost of Tsushima) blending game atmosphere with sharp real-life mindset",
+            "niche": "",
+            "persona": "",
+            "tone_rules": "",
+            "default_hashtags": [],
             "post_format": "single",
-            "posts_per_day": 4,
+            "posts_per_day": 2,
             "quality_passes": 3,
+            "auto_like_comments_24h": True,
+            "subreddits": [],
+            "rss_feeds": [],
+            "topic_seeds": [],
+            "visual_keywords": [],
             "setup_step": "",
             "ig_user_id": "",
             "ig_username": "",
@@ -64,9 +75,17 @@ def default_state() -> dict[str, Any]:
 
 def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
     sanitized = dict(state)
-    for key in ("seen_urls", "recent_topics", "recent_headlines", "used_image_ids", "replied_comment_ids"):
+    for key in (
+        "seen_urls",
+        "recent_topics",
+        "recent_headlines",
+        "used_image_ids",
+        "replied_comment_ids",
+    ):
         if isinstance(sanitized.get(key), list):
             sanitized[key] = sanitized[key][-400:]
+    if isinstance(sanitized.get("liked_comment_ids"), list):
+        sanitized["liked_comment_ids"] = sanitized["liked_comment_ids"][-1000:]
     if isinstance(sanitized.get("seen_topic_hashes"), list):
         sanitized["seen_topic_hashes"] = sanitized["seen_topic_hashes"][-800:]
     if isinstance(sanitized.get("banned_image_ids"), list):
@@ -79,6 +98,10 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
         sanitized["published_posts"] = sanitized["published_posts"][-150:]
     if isinstance(sanitized.get("pending_drafts"), list):
         sanitized["pending_drafts"] = sanitized["pending_drafts"][-60:]
+    if isinstance(sanitized.get("scheduled_uploads"), list):
+        sanitized["scheduled_uploads"] = sanitized["scheduled_uploads"][-60:]
+    if isinstance(sanitized.get("chat_history"), list):
+        sanitized["chat_history"] = sanitized["chat_history"][-16:]
     if isinstance(sanitized.get("rejection_lessons"), list):
         sanitized["rejection_lessons"] = sanitized["rejection_lessons"][-60:]
     if isinstance(sanitized.get("winning_patterns"), list):
@@ -87,7 +110,7 @@ def _sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _png_to_instagram_jpeg_bytes(image_path: Path, quality: int = 95) -> bytes:
-    """Converts a 1080x1350 PNG into sRGB JPEG bytes for Graph API v22.0 compatibility."""
+    """Converts a 1080x1350 PNG into sRGB JPEG bytes for Graph API compatibility."""
     with Image.open(image_path) as img:
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="JPEG", quality=quality, subsampling=0, optimize=True)
@@ -116,7 +139,7 @@ class VercelBlobStorage:
                 "x-allow-overwrite": "1",
             },
             data=body,
-            timeout=30,
+            timeout=60,
         )
         resp.raise_for_status()
         return str(resp.json()["url"])
@@ -132,7 +155,9 @@ class VercelBlobStorage:
         resp.raise_for_status()
         for blob in resp.json().get("blobs", []):
             if blob.get("pathname") == clean_path and blob.get("url"):
-                file_resp = requests.get(blob["url"], timeout=20)
+                file_resp = requests.get(blob["url"], headers=self._headers, timeout=20)
+                if not file_resp.ok:
+                    file_resp = requests.get(blob["url"], timeout=20)
                 if file_resp.status_code == 404:
                     return None
                 file_resp.raise_for_status()
@@ -144,6 +169,11 @@ class VercelBlobStorage:
         pathname = f"{self.settings.r2_slides_prefix}/{batch}/{slide_path.stem}.jpg"
         jpeg_bytes = _png_to_instagram_jpeg_bytes(slide_path)
         url = self._put_bytes(pathname, jpeg_bytes, "image/jpeg")
+        return url, url
+
+    def upload_bytes(self, pathname: str, body: bytes, content_type: str) -> tuple[str, str]:
+        """Uploads raw bytes (e.g. user-uploaded photo or MP4 Reel) and returns (key, public_url)."""
+        url = self._put_bytes(pathname, body, content_type)
         return url, url
 
     def delete_objects(self, keys_or_urls: list[str]) -> None:
@@ -187,7 +217,7 @@ class VercelBlobStorage:
 
 
 class R2Storage:
-    """Cloudflare R2 (boto3 S3-compatible) slide hosting and private state backend."""
+    """Cloudflare R2 (boto3 S3-compatible) media hosting and private state backend."""
 
     def __init__(self, settings: Settings, s3_client: Any | None = None) -> None:
         self.settings = settings
@@ -221,6 +251,17 @@ class R2Storage:
             CacheControl="public, max-age=3600",
         )
         return object_key, self.build_public_url(object_key)
+
+    def upload_bytes(self, pathname: str, body: bytes, content_type: str) -> tuple[str, str]:
+        clean_key = pathname.lstrip("/")
+        self.client.put_object(
+            Bucket=self.settings.r2_bucket_name,
+            Key=clean_key,
+            Body=body,
+            ContentType=content_type,
+            CacheControl="public, max-age=86400",
+        )
+        return clean_key, self.build_public_url(clean_key)
 
     def delete_objects(self, keys: list[str]) -> None:
         for key in keys:
@@ -279,7 +320,6 @@ class R2Storage:
 
 
 def create_storage(settings: Settings) -> VercelBlobStorage | R2Storage | None:
-    """Returns VercelBlobStorage when BLOB_READ_WRITE_TOKEN is set, else R2Storage."""
     if settings.has_blob_credentials():
         return VercelBlobStorage(settings)
     if settings.has_r2_credentials():

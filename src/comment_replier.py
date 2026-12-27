@@ -6,7 +6,9 @@ import hashlib
 import hmac
 import logging
 import re
+import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -206,3 +208,164 @@ def handle_webhook_comments(payload: dict[str, Any], settings: Settings) -> list
             }
         )
     return results
+
+
+def like_comment(
+    ig_user_id: str,
+    comment_id: str,
+    access_token: str,
+    graph_base_url: str,
+) -> bool:
+    """
+    Likes an Instagram comment (or nested reply) via official Meta Graph API:
+      POST /{ig-user-id}/likes  with {"comment_id": comment_id}
+    Requires permissions: instagram_basic + instagram_manage_engagement.
+    Idempotent on Meta's side.
+    """
+    if not ig_user_id or not comment_id or not access_token:
+        return False
+    try:
+        resp = requests.post(
+            f"{graph_base_url}/{ig_user_id}/likes",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"comment_id": comment_id},
+            timeout=15,
+        )
+        if resp.ok and resp.json().get("success", True):
+            return True
+        logger.warning(
+            "Could not like comment %s (HTTP %s): %s",
+            comment_id,
+            resp.status_code,
+            resp.text[:220],
+        )
+        return False
+    except requests.RequestException as exc:
+        logger.warning("Comment like request error for %s: %s", comment_id, exc)
+        return False
+
+
+def _parse_meta_timestamp(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    # Meta often returns "+0000" instead of "+00:00"
+    if len(s) >= 5 and s[-5] in {"+", "-"} and s[-3] != ":":
+        s = f"{s[:-2]}:{s[-2:]}"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def like_recent_comments_24h(
+    settings: Settings,
+    state: dict[str, Any],
+    lookback_hours: float = 24.0,
+    max_media: int = 15,
+    max_likes: int = 120,
+    delay_seconds: float = 0.25,
+) -> dict[str, Any]:
+    """
+    Sweeps recent posts & Reels on the account and likes every comment (and nested reply)
+    posted within the past `lookback_hours` (default 24h).
+    Skips own username and IDs already recorded in state['liked_comment_ids'].
+    Throttled cleanly (default 4 req/s) to stay well under Meta's 50 req / 5s limit.
+    """
+    token = str(state.get("active_ig_token") or settings.ig_access_token or "")
+    ig_user_id = settings.ig_user_id
+    if not (token and ig_user_id):
+        return {"status": "skipped", "reason": "missing_ig_credentials", "newly_liked": 0}
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    own_clean = settings.ig_username.strip().lstrip("@").lower()
+    liked_list: list[str] = list(state.get("liked_comment_ids") or [])
+    liked_set = set(liked_list)
+
+    stats: dict[str, Any] = {
+        "status": "ok",
+        "scanned_media": 0,
+        "newly_liked": 0,
+        "skipped_already_liked": 0,
+        "skipped_old_or_own": 0,
+        "errors": 0,
+    }
+
+    try:
+        media_resp = requests.get(
+            f"{settings.graph_base_url}/{ig_user_id}/media",
+            params={"fields": "id,timestamp,comments_count", "limit": max_media, "access_token": token},
+            timeout=25,
+        )
+        if not media_resp.ok:
+            return {
+                **stats,
+                "status": "error",
+                "reason": f"media_fetch_http_{media_resp.status_code}: {media_resp.text[:200]}",
+            }
+        media_items = media_resp.json().get("data") or []
+    except requests.RequestException as exc:
+        return {**stats, "status": "error", "reason": str(exc)}
+
+    for item in media_items:
+        if stats["newly_liked"] >= max_likes:
+            break
+        media_id = str(item.get("id") or "")
+        if not media_id:
+            continue
+        stats["scanned_media"] += 1
+
+        try:
+            c_resp = requests.get(
+                f"{settings.graph_base_url}/{media_id}/comments",
+                params={
+                    "fields": "id,username,timestamp,replies{id,username,timestamp}",
+                    "limit": 50,
+                    "access_token": token,
+                },
+                timeout=20,
+            )
+            if not c_resp.ok:
+                stats["errors"] += 1
+                continue
+            comments = c_resp.json().get("data") or []
+        except requests.RequestException:
+            stats["errors"] += 1
+            continue
+
+        candidates: list[dict[str, Any]] = []
+        for c in comments:
+            candidates.append(c)
+            nested = (c.get("replies") or {}).get("data") or []
+            candidates.extend(nested)
+
+        for c in candidates:
+            if stats["newly_liked"] >= max_likes:
+                break
+            cid = str(c.get("id") or "").strip()
+            if not cid:
+                continue
+            if cid in liked_set:
+                stats["skipped_already_liked"] += 1
+                continue
+            author = str(c.get("username") or "").strip().lstrip("@").lower()
+            if own_clean and author == own_clean:
+                stats["skipped_old_or_own"] += 1
+                continue
+            ts = _parse_meta_timestamp(c.get("timestamp"))
+            if ts is not None and ts < cutoff:
+                stats["skipped_old_or_own"] += 1
+                continue
+
+            if like_comment(ig_user_id, cid, token, settings.graph_base_url):
+                liked_set.add(cid)
+                liked_list.append(cid)
+                stats["newly_liked"] += 1
+                if delay_seconds > 0:
+                    time.sleep(delay_seconds)
+            else:
+                stats["errors"] += 1
+
+    state["liked_comment_ids"] = liked_list[-1000:]
+    return stats
