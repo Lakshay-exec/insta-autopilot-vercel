@@ -181,17 +181,17 @@ def _build_free_dark_editorial_bg(dest_path: Path, width: int = 1080, height: in
 
 
 def _fetch_free_pollinations_image(prompt: str, dest_path: Path, width: int = 1080, height: int = 1350) -> Path | None:
-    """Generates a real character-styled editorial image for free via Pollinations.ai (no API key)."""
+    """Generates a real character-styled editorial image for free via Pollinations.ai (FLUX model, no API key)."""
     import urllib.parse
 
     seed = random.randint(1, 999_999_999)
-    encoded = urllib.parse.quote(prompt[:420], safe="")
+    encoded = urllib.parse.quote(prompt[:520], safe="")
     url = (
         f"https://image.pollinations.ai/prompt/{encoded}"
-        f"?width={width}&height={height}&nologo=true&seed={seed}&enhance=true"
+        f"?width={width}&height={height}&nologo=true&model=flux&seed={seed}"
     )
     try:
-        resp = requests.get(url, headers=_HEADERS, timeout=45)
+        resp = requests.get(url, headers=_HEADERS, timeout=55)
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if resp.ok and ctype.startswith("image/") and len(resp.content) > 15_000:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -239,9 +239,9 @@ def generate_character_image(scene_prompt: str, settings: Settings, dest_path: P
     """
     character_hint = settings.character_prompt or settings.brand_persona
     full_prompt = (
-        f"{scene_prompt}. {character_hint}. "
-        "Photorealistic editorial photography, moody minimalist aesthetic, dramatic natural light, "
-        "3:4 vertical portrait framing with clean dark upper/lower breathing room for text overlay. "
+        f"{character_hint}. Scene mood: {scene_prompt}. "
+        "Photorealistic editorial portrait photography, moody minimalist aesthetic, dramatic rim lighting, "
+        "3:4 vertical portrait framing with clean dark lower breathing room for text overlay. "
         "STRICT: ZERO text, ZERO letters, ZERO captions, ZERO logos, ZERO watermarks."
     )
     if settings.gemini_api_key:
