@@ -180,6 +180,29 @@ def _build_free_dark_editorial_bg(dest_path: Path, width: int = 1080, height: in
     return dest_path
 
 
+def _fetch_free_pollinations_image(prompt: str, dest_path: Path, width: int = 1080, height: int = 1350) -> Path | None:
+    """Generates a real character-styled editorial image for free via Pollinations.ai (no API key)."""
+    import urllib.parse
+
+    seed = random.randint(1, 999_999_999)
+    encoded = urllib.parse.quote(prompt[:420], safe="")
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width={width}&height={height}&nologo=true&seed={seed}&enhance=true"
+    )
+    try:
+        resp = requests.get(url, headers=_HEADERS, timeout=45)
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if resp.ok and ctype.startswith("image/") and len(resp.content) > 15_000:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            dest_path.write_bytes(resp.content)
+            return dest_path
+        logger.warning("Pollinations returned HTTP %s (%s, %d bytes)", resp.status_code, ctype, len(resp.content))
+    except Exception as exc:
+        logger.warning("Pollinations image generation failed: %s", exc)
+    return None
+
+
 def _fetch_free_moody_bg(query: str, dest_path: Path) -> Path | None:
     """Fetches a free SFW dark/minimalist photo from Wallhaven (no API key required)."""
     short_q = " ".join(query.split()[:3]) or "dark minimalist"
@@ -245,12 +268,17 @@ def generate_character_image(scene_prompt: str, settings: Settings, dest_path: P
             except Exception as exc:
                 logger.warning("Gemini image model %s skipped (%s); trying next/free fallback.", model_name, str(exc)[:140])
 
-    # Free fallback 1: Wallhaven dark minimalist photography (zero API key)
+    # Free fallback 1: Real AI character image via Pollinations.ai ($0/month, no API key)
+    pollinations_bg = _fetch_free_pollinations_image(full_prompt, dest_path)
+    if pollinations_bg is not None:
+        return pollinations_bg
+
+    # Free fallback 2: Wallhaven dark minimalist photography (zero API key)
     free_bg = _fetch_free_moody_bg(settings.character_prompt or "dark minimalist", dest_path)
     if free_bg is not None:
         return free_bg
 
-    # Free fallback 2: Always-succeeds dark-matte radial spotlight canvas
+    # Free fallback 3: Always-succeeds dark-matte radial spotlight canvas
     return _build_free_dark_editorial_bg(dest_path)
 
 

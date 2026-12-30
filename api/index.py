@@ -2388,7 +2388,70 @@ async def telegram_webhook(
                 storage.save_state(state)
             return {"ok": True, "status": "ig_updated"}
 
-        # Box 1: Start Generating New
+        # /reset: clean reboot of old drafts, rejection prompts, and stale chat history
+        if text == "/reset":
+            state["pending_drafts"] = []
+            state["awaiting_rejection_draft_id"] = ""
+            state["awaiting_slide_fix"] = {}
+            state["active_batch"] = {}
+            state["chat_history"] = []
+            if storage is not None:
+                storage.save_state(state)
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    "🔄 Reset complete! Cleared old drafts & chat history.\n"
+                    "Use the buttons below, or drop any photo/video to schedule it with a Gemini caption:",
+                    reply_markup=main_menu_keyboard(),
+                )
+            return {"ok": True, "status": "reset_complete"}
+
+        # Modern Direct Format Buttons (NO Approve/Reject, NO old storybook_caps renderer!)
+        if text in {"⚡ Post Tweet Carousel", "🖼️ Post Quote Card"} or (
+            text in {"✨ Generate New", "/generate"}
+            and (settings.enable_tweet_carousels or settings.enable_quote_remix)
+        ):
+            if text == "⚡ Post Tweet Carousel":
+                chosen_mode = "tweet_carousel"
+            elif text == "🖼️ Post Quote Card":
+                chosen_mode = "quote_remix"
+            else:
+                chosen_mode = "quote_remix" if settings.enable_quote_remix else "tweet_carousel"
+
+            if token and chat_id:
+                send_message(
+                    token,
+                    chat_id,
+                    f"🚀 Creating & publishing a fresh **{chosen_mode.replace('_', ' ').title()}** on {settings.brand_handle}...",
+                    reply_markup=main_menu_keyboard(),
+                )
+            try:
+                res = execute_autopost(
+                    settings=settings,
+                    slot=1 if chosen_mode == "tweet_carousel" else 2,
+                    dry_run=False,
+                    force=True,
+                    mode=chosen_mode,
+                )
+                if token and chat_id:
+                    body = res.get("quote") or (" | ".join((res.get("slides") or [])[:2]))
+                    credit = f"\n— {res['credit']}" if res.get("credit") else ""
+                    send_message(
+                        token,
+                        chat_id,
+                        f"✅ Published ({chosen_mode.replace('_', ' ')})!\n"
+                        f"Media ID: `{res.get('media_id')}`\n\n"
+                        f"{body}{credit}",
+                        reply_markup=main_menu_keyboard(),
+                    )
+                return {"ok": True, **res}
+            except Exception as exc:
+                if token and chat_id:
+                    send_message(token, chat_id, f"⚠️ Publish failed: {str(exc)[:220]}", reply_markup=main_menu_keyboard())
+                return {"ok": True, "status": "publish_failed"}
+
+        # Box 1: Legacy approval-draft generator (only when tweet/quote modes are disabled)
         if text in {"✨ Generate New", "/generate"}:
             state["awaiting_rejection_draft_id"] = ""
             state["awaiting_slide_fix"] = {}
@@ -2682,6 +2745,26 @@ async def telegram_webhook(
                         f"❤️ Liked `{st.get('newly_liked', 0)}` comments from the past 24h (scanned {st.get('scanned_media', 0)} posts/Reels).",
                         reply_markup=main_menu_keyboard(),
                     )
+                elif brain.action == "generate_post":
+                    chosen_mode = "quote_remix" if settings.enable_quote_remix else "tweet_carousel"
+                    try:
+                        res = execute_autopost(
+                            settings=settings,
+                            slot=1 if chosen_mode == "tweet_carousel" else 2,
+                            dry_run=False,
+                            force=True,
+                            mode=chosen_mode,
+                        )
+                        body = res.get("quote") or (" | ".join((res.get("slides") or [])[:2]))
+                        credit = f"\n— {res['credit']}" if res.get("credit") else ""
+                        send_message(
+                            token,
+                            chat_id,
+                            f"✅ Published ({chosen_mode.replace('_', ' ')})!\nMedia ID: `{res.get('media_id')}`\n\n{body}{credit}",
+                            reply_markup=main_menu_keyboard(),
+                        )
+                    except Exception as exc:
+                        send_message(token, chat_id, f"⚠️ Publish failed: {str(exc)[:220]}", reply_markup=main_menu_keyboard())
                 elif brain.action == "show_queue":
                     up_n = len(state.get("scheduled_uploads") or [])
                     dr_n = len([d for d in state.get("pending_drafts", []) if d.get("status") in {"approved", "pending_approval"}])
@@ -2764,6 +2847,26 @@ def trigger_like_comments_24h(
     if storage is not None:
         storage.save_state(state)
     return stats
+
+
+@app.get("/api/reset-drafts")
+@app.post("/api/reset-drafts")
+def reset_old_drafts(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Clears legacy pending_drafts, stale chat history, and rejection states without wiping post history."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    storage = create_storage(settings)
+    if storage is None:
+        return {"status": "no_storage"}
+    state = storage.load_state()
+    cleared = len(state.get("pending_drafts") or [])
+    state["pending_drafts"] = []
+    state["awaiting_rejection_draft_id"] = ""
+    state["awaiting_slide_fix"] = {}
+    state["active_batch"] = {}
+    state["chat_history"] = []
+    storage.save_state(state)
+    return {"status": "reset_complete", "cleared_drafts": cleared}
 
 
 @app.get("/api/insights")

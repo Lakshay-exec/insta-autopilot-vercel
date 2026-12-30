@@ -141,17 +141,16 @@ def download_telegram_file(token: str, file_id: str) -> tuple[bytes, str]:
 
 
 def main_menu_keyboard() -> dict[str, Any]:
-    """Persistent Telegram reply keyboard."""
+    """Persistent clean Telegram reply keyboard."""
     return {
         "keyboard": [
             [
-                {"text": "✨ Generate New"},
-                {"text": "📅 Scheduled Posts"},
-                {"text": "📊 Analytics"},
+                {"text": "⚡ Post Tweet Carousel"},
+                {"text": "🖼️ Post Quote Card"},
             ],
             [
-                {"text": "❤️ Like 24h Comments"},
-                {"text": "🎯 Fix Carousel Slide"},
+                {"text": "📊 Analytics"},
+                {"text": "📅 Scheduled Posts"},
             ],
         ],
         "resize_keyboard": True,
