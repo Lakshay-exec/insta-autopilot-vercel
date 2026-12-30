@@ -290,41 +290,56 @@ def render_quote_overlay_slide(
     settings: Settings,
     out_path: Path,
 ) -> Path:
-    """Grades the generated character image to 1080x1350 and overlays the exact quote + optional credit."""
+    """Grades the generated character image to 1080x1350 with museum-grade editorial typography."""
     graded_path = out_path.parent / f"{out_path.stem}_graded.png"
+    preset = random.choice(["monochrome_noir", "matte_storybook", "cinematic_warm"])
     grade_image(
         source=bg_image_path,
         luts_dir=settings.luts_dir,
         lut_filename=settings.lut_filename,
-        desaturation_factor=settings.desaturation_factor,
-        vignette_strength=settings.vignette_strength,
-        grain_intensity=settings.grain_intensity,
+        desaturation_factor=0.78 if preset == "cinematic_warm" else settings.desaturation_factor,
+        vignette_strength=0.34,
+        grain_intensity=0.022,
         output_path=graded_path,
-        color_preset="cinematic_warm",
+        color_preset=preset,
     )
     with Image.open(graded_path) as base:
         canvas = base.convert("RGBA")
 
     w, h = canvas.size
-    # Soft bottom readability gradient so white quote text always pops cleanly
+
+    # Soft dual cinematic scrim: gentle top depth + smooth bottom readability fade
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
-    grad_start = int(h * 0.48)
+    top_end = int(h * 0.16)
+    for y in range(0, top_end):
+        r = 1.0 - (y / max(1, top_end))
+        od.line([(0, y), (w, y)], fill=(0, 0, 0, int(90 * (r ** 1.6))))
+    grad_start = int(h * 0.40)
     for y in range(grad_start, h):
         ratio = (y - grad_start) / max(1, h - grad_start)
-        alpha = int(205 * (ratio ** 1.35))
-        od.line([(0, y), (w, y)], fill=(0, 0, 0, alpha))
-    canvas = Image.alpha_composite(canvas, overlay).convert("RGB")
+        alpha = int(228 * (ratio ** 1.45))
+        od.line([(0, y), (w, y)], fill=(6, 6, 8, alpha))
+    canvas = Image.alpha_composite(canvas, overlay)
     draw = ImageDraw.Draw(canvas)
 
-    margin_x = 84
+    # Subtle micro-eyebrow at top (tracked minimal editorial feel)
+    mono_path = settings.fonts_dir / "JetBrainsMono.ttf"
+    eye_font = ImageFont.truetype(str(mono_path), 19) if mono_path.exists() else ImageFont.load_default()
+    tag_src = (settings.display_name or handle.strip().lstrip("@").split(".")[0] or "NOTES").upper()
+    eyebrow = f"{' '.join(tag_src)}   ·   P H I L O S O P H Y"
+    eb = draw.textbbox((0, 0), eyebrow, font=eye_font)
+    draw.text(((w - (eb[2] - eb[0])) / 2, 58), eyebrow, font=eye_font, fill=(220, 222, 226, 155))
+
+    margin_x = 104
     max_w = w - margin_x * 2
     q_text = quote.strip().strip('"').strip("“”")
 
-    # Adaptive quote typography
+    # Editorial serif pairing (Cormorant Garamond Italic / Instrument Serif)
     wc = len(q_text.split())
-    font_size = 56 if wc <= 12 else (48 if wc <= 22 else 42)
-    font_path = settings.fonts_dir / "InstrumentSerif-Regular.ttf"
+    use_italic = (wc <= 20) and (settings.fonts_dir / "CormorantGaramond-Italic.ttf").exists()
+    font_size = (64 if wc <= 12 else 54) if use_italic else (58 if wc <= 12 else (50 if wc <= 22 else 43))
+    font_path = settings.fonts_dir / ("CormorantGaramond-Italic.ttf" if use_italic else "InstrumentSerif-Regular.ttf")
     if not font_path.exists():
         font_path = settings.fonts_dir / "PlusJakartaSans.ttf"
     q_font = ImageFont.truetype(str(font_path), font_size) if font_path.exists() else ImageFont.load_default()
@@ -344,34 +359,42 @@ def render_quote_overlay_slide(
                 cur = word
         lines.append(cur)
 
-    line_h = int(font_size * 1.24)
+    # Opening decorative hairline + soft quote glyph
+    line_h = int(font_size * 1.28)
     block_h = len(lines) * line_h
     credit_clean = credit.strip().lstrip("—-– ")
-    credit_h = 56 if credit_clean else 0
-    bottom_pad = 128
+    credit_h = 74 if credit_clean else 22
+    bottom_pad = 132
     start_y = h - bottom_pad - credit_h - block_h
+
+    # Delicate horizontal accent line above quote
+    rule_w = 56
+    rule_y = start_y - 36
+    draw.line([((w - rule_w) / 2, rule_y), ((w + rule_w) / 2, rule_y)], fill=(230, 232, 236, 130), width=1)
 
     for line in lines:
         bb = draw.textbbox((0, 0), line, font=q_font)
         lw = bb[2] - bb[0]
-        draw.text(((w - lw) / 2, start_y), line, font=q_font, fill=(255, 255, 255))
+        lx = (w - lw) / 2
+        # Soft drop shadow for legibility
+        draw.text((lx, start_y + 2), line, font=q_font, fill=(0, 0, 0, 145))
+        draw.text((lx, start_y), line, font=q_font, fill=(246, 245, 242, 255))
         start_y += line_h
 
-    # Show credit ONLY if explicitly provided (leave blank when none is given!)
+    # Author credit (ONLY when explicitly provided — tracked minimalist small caps)
     if credit_clean:
-        meta_path = settings.fonts_dir / "PlusJakartaSans.ttf"
-        c_font = ImageFont.truetype(str(meta_path), 30) if meta_path.exists() else ImageFont.load_default()
-        c_label = f"— {credit_clean}"
-        cb = draw.textbbox((0, 0), c_label, font=c_font)
-        draw.text(((w - (cb[2] - cb[0])) / 2, start_y + 18), c_label, font=c_font, fill=(205, 208, 214))
+        c_font = ImageFont.truetype(str(mono_path), 22) if mono_path.exists() else ImageFont.load_default()
+        c_label = " ".join(credit_clean.upper())
+        c_text = f"—  {c_label}"
+        cb = draw.textbbox((0, 0), c_text, font=c_font)
+        draw.text(((w - (cb[2] - cb[0])) / 2, start_y + 26), c_text, font=c_font, fill=(208, 210, 215, 220))
 
-    # Subtle handle watermark at very bottom
-    h_path = settings.fonts_dir / "JetBrainsMono.ttf"
-    h_font = ImageFont.truetype(str(h_path), 24) if h_path.exists() else ImageFont.load_default()
+    # Minimal tracked handle at bottom
+    h_font = ImageFont.truetype(str(mono_path), 20) if mono_path.exists() else ImageFont.load_default()
     h_label = handle if handle.startswith("@") else f"@{handle}"
     hb = draw.textbbox((0, 0), h_label, font=h_font)
-    draw.text(((w - (hb[2] - hb[0])) / 2, h - 68), h_label, font=h_font, fill=(140, 144, 150))
+    draw.text(((w - (hb[2] - hb[0])) / 2, h - 66), h_label, font=h_font, fill=(175, 178, 184, 165))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_path, format="PNG")
+    canvas.convert("RGB").save(out_path, format="PNG")
     return out_path
