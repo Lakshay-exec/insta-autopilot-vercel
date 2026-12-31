@@ -194,6 +194,25 @@ class VercelBlobStorage:
         url = self._put_bytes(pathname, body, content_type)
         return url, url
 
+    def list_objects(self, prefix: str, limit: int = 100) -> list[dict[str, str]]:
+        clean_prefix = prefix.lstrip("/")
+        try:
+            resp = requests.get(
+                _BLOB_API_BASE,
+                headers=self._headers,
+                params={"prefix": clean_prefix, "limit": limit},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            return [
+                {"key": str(b.get("pathname") or ""), "url": str(b.get("url") or "")}
+                for b in (resp.json().get("blobs") or [])
+                if b.get("url")
+            ]
+        except Exception as exc:
+            logger.warning("Failed to list Vercel Blob prefix '%s': %s", clean_prefix, exc)
+            return []
+
     def delete_objects(self, keys_or_urls: list[str]) -> None:
         urls = [u for u in keys_or_urls if u.startswith("http")]
         if not urls:
@@ -280,6 +299,23 @@ class R2Storage:
             CacheControl="public, max-age=86400",
         )
         return clean_key, self.build_public_url(clean_key)
+
+    def list_objects(self, prefix: str, limit: int = 100) -> list[dict[str, str]]:
+        clean_prefix = prefix.lstrip("/")
+        try:
+            resp = self.client.list_objects_v2(
+                Bucket=self.settings.r2_bucket_name,
+                Prefix=clean_prefix,
+                MaxKeys=limit,
+            )
+            return [
+                {"key": str(o["Key"]), "url": self.build_public_url(str(o["Key"]))}
+                for o in (resp.get("Contents") or [])
+                if o.get("Key")
+            ]
+        except Exception as exc:
+            logger.warning("Failed to list R2 prefix '%s': %s", clean_prefix, exc)
+            return []
 
     def delete_objects(self, keys: list[str]) -> None:
         for key in keys:

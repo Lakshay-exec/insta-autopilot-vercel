@@ -180,63 +180,56 @@ def _build_free_dark_editorial_bg(dest_path: Path, width: int = 1080, height: in
     return dest_path
 
 
-def _fetch_free_pollinations_image(prompt: str, dest_path: Path, width: int = 1080, height: int = 1350) -> Path | None:
-    """Generates a real character-styled editorial image for free via Pollinations.ai (FLUX model, no API key)."""
-    import urllib.parse
-
-    seed = random.randint(1, 999_999_999)
-    encoded = urllib.parse.quote(prompt[:520], safe="")
-    url = (
-        f"https://image.pollinations.ai/prompt/{encoded}"
-        f"?width={width}&height={height}&nologo=true&model=flux&seed={seed}"
-    )
+def _pick_character_library_image(
+    storage: Any,
+    dest_path: Path,
+    recent_keys: set[str] | None = None,
+    prefix: str = "characters/",
+) -> tuple[Path, str] | None:
+    """Picks an image from the permanent `characters/` library in Vercel Blob / R2."""
+    if storage is None or not hasattr(storage, "list_objects"):
+        return None
+    items = [
+        it for it in storage.list_objects(prefix, limit=100)
+        if it.get("url") and any(it.get("key", "").lower().endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp"))
+    ]
+    if not items:
+        return None
+    recent = recent_keys or set()
+    fresh = [it for it in items if it.get("key") not in recent]
+    pool = fresh or items
+    chosen = random.choice(pool)
     try:
-        resp = requests.get(url, headers=_HEADERS, timeout=55)
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if resp.ok and ctype.startswith("image/") and len(resp.content) > 15_000:
+        resp = requests.get(chosen["url"], headers=_HEADERS, timeout=25)
+        if resp.ok and len(resp.content) > 5_000:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             dest_path.write_bytes(resp.content)
-            return dest_path
-        logger.warning("Pollinations returned HTTP %s (%s, %d bytes)", resp.status_code, ctype, len(resp.content))
+            return dest_path, chosen["key"]
     except Exception as exc:
-        logger.warning("Pollinations image generation failed: %s", exc)
+        logger.warning("Could not download character library image %s: %s", chosen.get("key"), exc)
     return None
 
 
-def _fetch_free_moody_bg(query: str, dest_path: Path) -> Path | None:
-    """Fetches a free SFW dark/minimalist photo from Wallhaven (no API key required)."""
-    short_q = " ".join(query.split()[:3]) or "dark minimalist"
-    for q in (short_q, "dark minimalist statue", "black aesthetic"):
-        try:
-            resp = requests.get(
-                "https://wallhaven.cc/api/v1/search",
-                headers=_HEADERS,
-                params={"q": q, "categories": "100", "purity": "100", "sorting": "favorites"},
-                timeout=10,
-            )
-            if not resp.ok:
-                continue
-            items = [it for it in resp.json().get("data", []) if it.get("path")]
-            if not items:
-                continue
-            chosen = random.choice(items[:10])
-            img_resp = requests.get(chosen["path"], headers=_HEADERS, timeout=15)
-            if img_resp.ok:
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                dest_path.write_bytes(img_resp.content)
-                return dest_path
-        except Exception as exc:
-            logger.debug("Free background lookup failed for '%s': %s", q, exc)
-    return None
-
-
-def generate_character_image(scene_prompt: str, settings: Settings, dest_path: Path) -> Path:
+def generate_character_image(
+    scene_prompt: str,
+    settings: Settings,
+    dest_path: Path,
+    storage: Any = None,
+    recent_char_keys: set[str] | None = None,
+) -> tuple[Path, str]:
     """
-    Tries Gemini image generation first (if billing/quota allows).
-    When on the free tier (429 / limit: 0), automatically falls back to a free
-    dark minimalist editorial photo or locally rendered dark-matte spotlight canvas
-    so posting ALWAYS works at $0/month.
+    Character image resolver (zero watermarks, zero off-brand alien faces):
+    1. Permanent `characters/` library in Vercel Blob / R2 (100% consistent character, $0/month)
+    2. Gemini image generation (if user has a billed Gemini API key)
+    3. Clean dark-matte radial spotlight canvas (always-succeeds fallback)
+    Returns (image_path, character_library_key_or_empty).
     """
+    # Priority 1: Permanent verified character library (100% consistent brand mascot, $0/month!)
+    lib_pick = _pick_character_library_image(storage, dest_path, recent_keys=recent_char_keys)
+    if lib_pick is not None:
+        return lib_pick
+
+    # Priority 2: Gemini image generation (works automatically if user enables AI Studio billing)
     character_hint = settings.character_prompt or settings.brand_persona
     full_prompt = (
         f"{character_hint}. Scene mood: {scene_prompt}. "
@@ -264,22 +257,12 @@ def generate_character_image(scene_prompt: str, settings: Settings, dest_path: P
                     if inline is not None and getattr(inline, "data", None):
                         dest_path.parent.mkdir(parents=True, exist_ok=True)
                         dest_path.write_bytes(inline.data)
-                        return dest_path
+                        return dest_path, ""
             except Exception as exc:
-                logger.warning("Gemini image model %s skipped (%s); trying next/free fallback.", model_name, str(exc)[:140])
+                logger.warning("Gemini image model %s skipped (%s).", model_name, str(exc)[:140])
 
-    # Free fallback 1: Real AI character image via Pollinations.ai ($0/month, no API key)
-    pollinations_bg = _fetch_free_pollinations_image(full_prompt, dest_path)
-    if pollinations_bg is not None:
-        return pollinations_bg
-
-    # Free fallback 2: Wallhaven dark minimalist photography (zero API key)
-    free_bg = _fetch_free_moody_bg(settings.character_prompt or "dark minimalist", dest_path)
-    if free_bg is not None:
-        return free_bg
-
-    # Free fallback 3: Always-succeeds dark-matte radial spotlight canvas
-    return _build_free_dark_editorial_bg(dest_path)
+    # Priority 3: Clean dark-matte radial spotlight canvas (never watermarked or off-brand)
+    return _build_free_dark_editorial_bg(dest_path), ""
 
 
 def render_quote_overlay_slide(

@@ -1154,7 +1154,17 @@ def execute_autopost(
         if extracted is None:
             extracted = generate_fresh_quote(settings, recent_quotes=state.get("recent_headlines", []))
 
-        bg_path = generate_character_image(extracted.scene_prompt, settings, work_dir / "char_bg.png")
+        recent_char_keys = list(state.get("recent_character_keys") or [])
+        bg_path, used_char_key = generate_character_image(
+            extracted.scene_prompt,
+            settings,
+            work_dir / "char_bg.png",
+            storage=storage,
+            recent_char_keys=set(recent_char_keys),
+        )
+        if used_char_key:
+            recent_char_keys.append(used_char_key)
+            state["recent_character_keys"] = recent_char_keys[-6:]
         final_slide = render_quote_overlay_slide(
             bg_image_path=bg_path,
             quote=extracted.quote,
@@ -2237,6 +2247,23 @@ async def telegram_webhook(
                 )
                 return {"ok": True, "status": "storage_missing"}
             raw_caption = str(msg.get("caption") or "").strip()
+            # Shortcut: send a photo with caption "bg" / "character" to save it to the permanent quote-card mascot library!
+            if upload_media_type == "photo" and raw_caption.lower() in {"bg", "character", "mascot", "zyph", "statue"}:
+                try:
+                    file_bytes, _fp = download_telegram_file(token, upload_file_id)
+                    cid = uuid.uuid4().hex[:8]
+                    ckey = f"characters/{cid}.{upload_ext}"
+                    storage.upload_bytes(ckey, file_bytes, upload_mime)
+                    send_message(
+                        token,
+                        chat_id,
+                        f"✅ Added to permanent character library (`{ckey}`)! Every quote card will rotate through these automatically.",
+                        reply_markup=main_menu_keyboard(),
+                    )
+                    return {"ok": True, "status": "character_added", "key": ckey}
+                except Exception as exc:
+                    send_message(token, chat_id, f"⚠️ Could not save character image: {str(exc)[:200]}")
+                    return {"ok": True, "status": "character_save_failed"}
             try:
                 file_bytes, _fp = download_telegram_file(token, upload_file_id)
                 upload_id = uuid.uuid4().hex[:8]
@@ -2847,6 +2874,29 @@ def trigger_like_comments_24h(
     if storage is not None:
         storage.save_state(state)
     return stats
+
+
+@app.post("/api/character-bg")
+async def upload_character_bg(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    name: str = Query(default=""),
+) -> dict[str, Any]:
+    """Uploads a permanent mascot/character background PNG/JPG into `characters/` in Blob/R2."""
+    settings = load_settings()
+    _authorize_cron(authorization, settings, dry_run=False)
+    storage = create_storage(settings)
+    if storage is None:
+        raise HTTPException(status_code=400, detail="Storage not configured.")
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty body.")
+    ctype = request.headers.get("content-type") or "image/png"
+    ext = "jpg" if "jpeg" in ctype or "jpg" in ctype else "png"
+    fname = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_") or uuid.uuid4().hex[:10]
+    key = f"characters/{fname}.{ext}"
+    obj_key, pub_url = storage.upload_bytes(key, body, ctype)
+    return {"status": "saved", "key": obj_key, "url": pub_url}
 
 
 @app.get("/api/reset-drafts")
