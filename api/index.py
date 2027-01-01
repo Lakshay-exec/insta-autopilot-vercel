@@ -2871,7 +2871,7 @@ def trigger_like_comments_24h(
     if not enabled and not force:
         return {"status": "disabled", "newly_liked": 0}
     stats = like_recent_comments_24h(settings, state, lookback_hours=hours)
-    if storage is not None:
+    if storage is not None and int(stats.get("newly_liked") or 0) > 0:
         storage.save_state(state)
     return stats
 

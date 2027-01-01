@@ -57,12 +57,12 @@
       "requestMethod": "GET"
     },
     "publish-due-uploads": {
-      "schedule": "*/30 * * * *",
+      "schedule": "0 */2 * * *",
       "path": "/api/publish-due",
       "requestMethod": "GET"
     },
     "like-comments-24h": {
-      "schedule": "15 * * * *",
+      "schedule": "15 */6 * * *",
       "path": "/api/like-comments-24h",
       "requestMethod": "GET"
     }
