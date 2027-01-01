@@ -1340,7 +1340,7 @@ def health() -> dict[str, str]:
 @app.get("/api/autopost")
 def autopost(
     authorization: str | None = Header(default=None),
-    slot: int | None = Query(default=None, ge=1, le=4),
+    slot: int | None = Query(default=None, ge=1, le=12),
     dry_run: bool = Query(default=False),
     post_type: Literal["single", "carousel"] | None = Query(default=None),
     sample_image: str | None = Query(default=None),

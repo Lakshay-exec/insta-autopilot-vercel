@@ -24,7 +24,7 @@ class BotSettingsPatch(BaseModel):
     tone_rules: str | None = None
     default_hashtags: list[str] | None = None
     post_format: Literal["single", "carousel", "mix"] | None = None
-    posts_per_day: int | None = Field(default=None, ge=1, le=6)
+    posts_per_day: int | None = Field(default=None, ge=1, le=12)
     quality_passes: int | None = Field(default=None, ge=1, le=10)
     auto_like_comments_24h: bool | None = None
     subreddits: list[str] | None = None

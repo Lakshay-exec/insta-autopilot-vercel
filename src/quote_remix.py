@@ -346,6 +346,8 @@ def render_quote_overlay_slide(
     line_h = int(font_size * 1.28)
     block_h = len(lines) * line_h
     credit_clean = credit.strip().lstrip("—-– ")
+    if credit_clean.lower() in {"anonymous", "unknown", "none", "n/a", "unattributed"}:
+        credit_clean = ""
     credit_h = 74 if credit_clean else 22
     bottom_pad = 132
     start_y = h - bottom_pad - credit_h - block_h
