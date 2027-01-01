@@ -58,6 +58,12 @@ class Settings(BaseModel):
     # Automatic 24h Comment Liker (runs after every published Post or Reel)
     auto_like_comments_24h: bool = True
 
+    # Supabase Storage (100% free, zero credit card)
+    supabase_url: str = ""
+    supabase_service_key: str = ""
+    supabase_bucket: str = "autopilot"
+    supabase_private_bucket: str = ""
+
     # Vercel Blob (zero-card default) or Cloudflare R2
     blob_read_write_token: str = ""
     r2_account_id: str = ""
@@ -130,6 +136,9 @@ class Settings(BaseModel):
     def has_ig_credentials(self) -> bool:
         return bool(self.ig_access_token and self.ig_user_id)
 
+    def has_supabase_credentials(self) -> bool:
+        return bool(self.supabase_url and self.supabase_service_key)
+
     def has_blob_credentials(self) -> bool:
         return bool(self.blob_read_write_token)
 
@@ -143,7 +152,11 @@ class Settings(BaseModel):
         )
 
     def has_storage_credentials(self) -> bool:
-        return self.has_blob_credentials() or self.has_r2_credentials()
+        return (
+            self.has_supabase_credentials()
+            or self.has_blob_credentials()
+            or self.has_r2_credentials()
+        )
 
     def validate_live_requirements(self) -> None:
         missing: list[str] = []
@@ -154,7 +167,7 @@ class Settings(BaseModel):
         if not self.ig_user_id:
             missing.append("IG_USER_ID")
         if not self.has_storage_credentials():
-            missing.append("BLOB_READ_WRITE_TOKEN (or R2_* credentials)")
+            missing.append("SUPABASE_URL/SUPABASE_SERVICE_KEY (or BLOB_READ_WRITE_TOKEN / R2_*)")
         if missing:
             raise ValueError(
                 "Missing required environment variables for live publishing: "
@@ -218,6 +231,10 @@ def load_settings(
         ),
         auto_like_comments_24h=os.environ.get("AUTO_LIKE_COMMENTS_24H", "true").strip().lower()
         in {"1", "true", "yes", "on"},
+        supabase_url=os.environ.get("SUPABASE_URL", "").strip().rstrip("/"),
+        supabase_service_key=os.environ.get("SUPABASE_SERVICE_KEY", "").strip(),
+        supabase_bucket=os.environ.get("SUPABASE_BUCKET", "autopilot").strip() or "autopilot",
+        supabase_private_bucket=os.environ.get("SUPABASE_PRIVATE_BUCKET", "").strip(),
         blob_read_write_token=os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip(),
         r2_account_id=os.environ.get("R2_ACCOUNT_ID", "").strip(),
         r2_access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),

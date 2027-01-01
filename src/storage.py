@@ -373,7 +373,121 @@ class R2Storage:
         )
 
 
-def create_storage(settings: Settings) -> VercelBlobStorage | R2Storage | None:
+class SupabaseStorage:
+    """100% free, zero-credit-card Supabase Storage backend over pure REST API."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.base_url = settings.supabase_url.rstrip("/")
+        self.key = settings.supabase_service_key
+        self.public_bucket = settings.supabase_bucket or "autopilot"
+        self.private_bucket = settings.supabase_private_bucket or self.public_bucket
+        self._headers = {
+            "Authorization": f"Bearer {self.key}",
+            "apikey": self.key,
+        }
+
+    def _public_url(self, bucket: str, path: str) -> str:
+        return f"{self.base_url}/storage/v1/object/public/{bucket}/{path.lstrip('/')}"
+
+    def _upload_raw(self, bucket: str, path: str, body: bytes, content_type: str) -> str:
+        clean = path.lstrip("/")
+        resp = requests.post(
+            f"{self.base_url}/storage/v1/object/{bucket}/{clean}",
+            headers={**self._headers, "Content-Type": content_type, "x-upsert": "true"},
+            data=body,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        return clean
+
+    def _get_json(self, bucket: str, path: str) -> dict[str, Any] | None:
+        clean = path.lstrip("/")
+        resp = requests.get(
+            f"{self.base_url}/storage/v1/object/authenticated/{bucket}/{clean}",
+            headers=self._headers,
+            timeout=20,
+        )
+        if resp.status_code in (400, 404):
+            return None
+        resp.raise_for_status()
+        return json.loads(resp.text)
+
+    def upload_slide(self, slide_path: Path, run_id: str | None = None) -> tuple[str, str]:
+        batch = run_id or uuid.uuid4().hex[:12]
+        obj_path = f"{self.settings.r2_slides_prefix}/{batch}/{slide_path.stem}.jpg"
+        jpeg_bytes = _png_to_instagram_jpeg_bytes(slide_path)
+        self._upload_raw(self.public_bucket, obj_path, jpeg_bytes, "image/jpeg")
+        return obj_path, self._public_url(self.public_bucket, obj_path)
+
+    def upload_bytes(self, pathname: str, body: bytes, content_type: str) -> tuple[str, str]:
+        clean = self._upload_raw(self.public_bucket, pathname, body, content_type)
+        return clean, self._public_url(self.public_bucket, clean)
+
+    def list_objects(self, prefix: str, limit: int = 100) -> list[dict[str, str]]:
+        clean = prefix.strip("/")
+        try:
+            resp = requests.post(
+                f"{self.base_url}/storage/v1/object/list/{self.public_bucket}",
+                headers={**self._headers, "Content-Type": "application/json"},
+                json={"prefix": clean, "limit": limit, "offset": 0},
+                timeout=20,
+            )
+            resp.raise_for_status()
+            out: list[dict[str, str]] = []
+            for item in resp.json() or []:
+                name = str(item.get("name") or "")
+                if not name or item.get("id") is None:
+                    continue
+                full = f"{clean}/{name}" if clean else name
+                out.append({"key": full, "url": self._public_url(self.public_bucket, full)})
+            return out
+        except Exception as exc:
+            logger.warning("Failed to list Supabase prefix '%s': %s", clean, exc)
+            return []
+
+    def delete_objects(self, keys: list[str]) -> None:
+        clean_keys = [k.lstrip("/") for k in keys if k and not k.startswith("http")]
+        if not clean_keys:
+            return
+        try:
+            requests.delete(
+                f"{self.base_url}/storage/v1/object/{self.public_bucket}",
+                headers={**self._headers, "Content-Type": "application/json"},
+                json={"prefixes": clean_keys},
+                timeout=20,
+            )
+        except Exception as exc:
+            logger.warning("Failed to delete Supabase objects: %s", exc)
+
+    def load_state(self) -> dict[str, Any]:
+        data = self._get_json(self.private_bucket, self.settings.r2_state_key)
+        state = default_state()
+        if isinstance(data, dict):
+            state.update(data)
+        return state
+
+    def save_state(self, state: dict[str, Any]) -> None:
+        payload = json.dumps(_sanitize_state(state), indent=2, ensure_ascii=False).encode("utf-8")
+        self._upload_raw(self.private_bucket, self.settings.r2_state_key, payload, "application/json")
+
+    def load_performance_brief(self) -> PerformanceBrief | None:
+        data = self._get_json(self.private_bucket, self.settings.r2_brief_key)
+        if not data:
+            return None
+        try:
+            return PerformanceBrief.model_validate(data)
+        except Exception:
+            return None
+
+    def save_performance_brief(self, brief: PerformanceBrief) -> None:
+        payload = json.dumps(brief.model_dump(), indent=2, ensure_ascii=False).encode("utf-8")
+        self._upload_raw(self.private_bucket, self.settings.r2_brief_key, payload, "application/json")
+
+
+def create_storage(settings: Settings) -> SupabaseStorage | VercelBlobStorage | R2Storage | None:
+    if settings.has_supabase_credentials():
+        return SupabaseStorage(settings)
     if settings.has_blob_credentials():
         return VercelBlobStorage(settings)
     if settings.has_r2_credentials():
